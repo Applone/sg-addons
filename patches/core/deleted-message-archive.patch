@@ -1862,10 +1862,10 @@ index 6461aae..4d53c57 100644
      else { return false }
 diff --git a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
 new file mode 100644
-index 0000000..a6695da
+index 00000000..854808c0
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,393 @@
 +import Foundation
 +import Postbox
 +import SGAdditionalCore
@@ -1986,6 +1986,47 @@ index 0000000..a6695da
 +    profile.saveDeleted = profile.archive.capturesDeleted(chat: key, bot: bot, enabled: profile.saveDeleted)
 +    profile.saveEditHistory = profile.archive.capturesHistory(chat: key, bot: bot, enabled: profile.saveEditHistory)
 +    return profile
++}
++
++func additionalSavedMessageConfirmationVersions(
++    account: PeerId, messages: [Message], excluding checked: Set<MessageId>
++) -> [MessageId: UInt32] {
++    var versions: [MessageId: UInt32] = [:]
++    for message in messages {
++        let id = message.id
++        guard id.peerId == account, !checked.contains(id),
++            additionalCanArchive(attributes: message.attributes, media: message.media),
++            let key = additionalMessageKey(account: account, id: id),
++            let archived = additionalArchivedID(account: account, id: id),
++            !MessageArchive.shared.isDeleted(key), !DeletedMessageArchive.shared.isDeleted(archived)
++        else { continue }
++        versions[id] = message.stableVersion
++        if versions.count == historyFillConfirmationLimit { break }
++    }
++    return versions
++}
++
++/// Saved Messages can still display cached rows after the app's separate archive metadata is lost.
++func additionalConfirmSavedMessages(
++    account: PeerId, postbox: Postbox, source: FetchMessageHistoryHoleSource, session: ArchiveSession,
++    versions: [MessageId: UInt32]
++) -> Signal<Void, NoError> {
++    let ids = versions.keys.filter { $0.peerId == account && $0.namespace == Namespaces.Message.Cloud }
++    return confirmStoredMessages(accountPeerId: account, postbox: postbox, source: source, ids: ids)
++        |> mapToSignal { confirmation -> Signal<Void, NoError> in
++            guard !confirmation.missing.isEmpty else { return .single(()) }
++            return postbox.transaction { transaction -> Void in
++                ArchiveSessions.shared.perform(session) {
++                    for id in confirmation.missing.sorted() {
++                        // A newer cache write or a local deletion wins while the lookup is in flight.
++                        guard let version = versions[id], transaction.getMessage(id)?.stableVersion == version else {
++                            continue
++                        }
++                        _ = additionalRetainDeleted(account: account, id: id, transaction: transaction)
++                    }
++                }
++            }
++        }
 +}
 +
 +public func additionalArchivedRevision(_ message: ArchivedMessage) throws -> MessageRevision {
@@ -2420,13 +2461,14 @@ index e833bda..1fe1d79 100644
      }
 diff --git a/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
 new file mode 100644
-index 0000000..b5fb02b
+index 00000000..aba2f74a
 --- /dev/null
 +++ b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,164 @@
 +import Foundation
 +import Postbox
 +import SGAdditionalCore
++import TelegramApi
 +import XCTest
 +
 +@testable import TelegramCore
@@ -2518,6 +2560,75 @@ index 0000000..b5fb02b
 +        XCTAssertFalse(additionalPluginIsOrigin(correlation, account: first))
 +    }
 +}
++
++final class AdditionalSavedMessageTests: StateSyncTestCase {
++    func testSavedTextAndPhotosRepairOnlyConfirmedDeletionsOfUnchangedRows() throws {
++        let account = StateSyncFixture.userPeerId(771128)
++        let accountKey = additionalAccountKey(account)
++        let settings = AddonSettings.shared
++        let previousProfile = settings.profile(accountKey)
++        var profile = AddonProfile()
++        profile.saveDeleted = true
++        try settings.save(profile, account: accountKey)
++        let session = ArchiveSessions.shared.begin(account: accountKey)
++        defer {
++            try? ArchiveSessions.shared.end(account: accountKey) {
++                try DeletedMessageArchive.shared.removeAccount(accountKey)
++                try MessageArchive.shared.purgeMetadata(account: accountKey)
++            }
++            try? settings.save(previousProfile, account: accountKey)
++        }
++        try DeletedMessageArchive.shared.authorizeAccount(accountKey)
++        self.fixture.transaction { transaction in
++            transaction.setMessageProcessingSessionValidator { true }
++        }
++
++        let ids = (1...4).map { MessageId(peerId: account, namespace: Namespaces.Message.Cloud, id: Int32($0)) }
++        let image = TelegramMediaImage(
++            imageId: MediaId(namespace: Namespaces.Media.CloudImage, id: 1), representations: [],
++            immediateThumbnailData: nil, reference: nil, partialReference: nil, flags: [])
++        let photoID = ids[3]
++        let deletedIDs: Set<MessageId> = [ids[0], photoID]
++        let messages = try ids.map { id in
++            self.fixture.storeMessage(
++                peerId: account, id: id.id, timestamp: self.baseDate, authorId: nil, text: "Cached text",
++                incoming: false, media: id == photoID ? [image] : [])
++            return try XCTUnwrap(self.fixture.message(id))
++        }
++        let versions = additionalSavedMessageConfirmationVersions(account: account, messages: messages, excluding: [])
++        XCTAssertEqual(Set(versions.keys), Set(ids))
++        self.fixture.transaction { transaction in
++            transaction.updateMessage(ids[2]) { message in
++                .update(additionalArchiveStored(message.withUpdatedTimestamp(self.baseDate + 1)))
++            }
++        }
++        self.server.on(
++            "messages.getMessages",
++            .result(
++                StateSyncApi.messages([
++                    Api.Message.messageEmpty(.init(flags: 0, id: ids[0].id, peerId: nil)),
++                    StateSyncApi.privateMessage(
++                        id: ids[1].id, peerUserId: 771128, date: self.baseDate, outgoing: true),
++                ])))
++
++        let repaired = self.fixture.wait(
++            additionalConfirmSavedMessages(
++                account: account, postbox: self.fixture.postbox, source: .network(self.network),
++                session: session, versions: versions))
++        XCTAssertNotNil(repaired)
++        XCTAssertEqual(self.server.requestNames, ["messages.getMessages"])
++        XCTAssertEqual(self.server.requests.first?.payload, HistoryFillApi.getMessagesPayload(ids: ids.map(\.id)))
++        for id in ids {
++            let archiveId = try XCTUnwrap(additionalArchivedID(account: account, id: id))
++            let legacyKey = try XCTUnwrap(additionalMessageKey(account: account, id: id))
++            XCTAssertEqual(DeletedMessageArchive.shared.isDeleted(archiveId), deletedIDs.contains(id))
++            XCTAssertEqual(MessageArchive.shared.isDeleted(legacyKey), deletedIDs.contains(id))
++            let stored = try XCTUnwrap(self.fixture.message(id))
++            XCTAssertEqual(stored.text, "Cached text")
++            XCTAssertEqual(stored.media.first is TelegramMediaImage, id == photoID)
++        }
++    }
++}
 diff --git a/build-system/Make/Make.py b/build-system/Make/Make.py
 index e2ad1b85..c2f97b61 100644
 --- a/build-system/Make/Make.py
@@ -2545,3 +2656,66 @@ index e2ad1b85..c2f97b61 100644
      testParser.add_argument(
          '--target',
          type=str,
+diff --git a/submodules/TelegramCore/Sources/State/AccountViewTracker.swift b/submodules/TelegramCore/Sources/State/AccountViewTracker.swift
+index cb9ee142..c90d0d08 100644
+--- a/submodules/TelegramCore/Sources/State/AccountViewTracker.swift
++++ b/submodules/TelegramCore/Sources/State/AccountViewTracker.swift
+@@ -2,2 +2,3 @@ import Foundation
+ import Postbox
++import SGAdditionalCore
+ import SwiftSignalKit
+@@ -296,2 +297,4 @@ public final class AccountViewTracker {
+     private let queue = Queue()
++    private var savedMessageConfirmationTimes: [MessageId: Double] = [:]
++    private let savedMessageConfirmationDisposables = DisposableSet()
+     private var nextViewId: Int32 = 0
+@@ -403,2 +406,3 @@ public final class AccountViewTracker {
+     deinit {
++        self.savedMessageConfirmationDisposables.dispose()
+         self.updatedViewCountDisposables.dispose()
+@@ -1952,1 +1956,32 @@ public final class AccountViewTracker {
++    private func confirmCachedSavedMessages(_ entries: [MessageHistoryEntry]) {
++        guard let account = self.account, let session = account.additionalArchiveSession,
++            let chat = additionalChatKey(account.peerId)
++        else { return }
++        let profile = AddonSettings.shared.profile(session.account)
++        guard profile.archive.capturesDeleted(chat: chat, bot: false, enabled: profile.saveDeleted) else { return }
++
++        let now = ProcessInfo.processInfo.systemUptime
++        self.savedMessageConfirmationTimes = self.savedMessageConfirmationTimes.filter { now - $0.value < 300 }
++        let versions = additionalSavedMessageConfirmationVersions(
++            account: account.peerId, messages: entries.map(\.message),
++            excluding: Set(self.savedMessageConfirmationTimes.keys))
++        guard !versions.isEmpty else { return }
++        for id in versions.keys {
++            self.savedMessageConfirmationTimes[id] = now
++        }
++
++        let disposable = MetaDisposable()
++        self.savedMessageConfirmationDisposables.add(disposable)
++        disposable.set(
++            (additionalConfirmSavedMessages(
++                account: account.peerId, postbox: account.postbox, source: .network(account.network),
++                session: session, versions: versions)
++                |> timeout(10, queue: self.queue, alternate: .complete())
++                |> deliverOn(self.queue)).start(completed: { [weak self, weak disposable] in
++                    if let disposable {
++                        self?.savedMessageConfirmationDisposables.remove(disposable)
++                    }
++                }))
++    }
++
+     func wrappedMessageHistorySignal(chatLocation: ChatLocationInput, signal: Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError>, fixedCombinedReadStates: MessageHistoryViewReadState?, addHoleIfNeeded: Bool) -> Signal<(MessageHistoryView, ViewUpdateType, InitialMessageHistoryData?), NoError> {
+@@ -1987,1 +2022,12 @@ public final class AccountViewTracker {
++        if chatLocation.peerId == self.accountPeerId {
++            let savedMessages =
++                signal
++                |> afterNext { [weak self] view, _, _ in
++                    self?.queue.async { [weak self] in
++                        self?.confirmCachedSavedMessages(view.entries)
++                    }
++                }
++            signal = savedMessages
++        }
++
+         let history = withState(signal, { [weak self] () -> Int32 in
