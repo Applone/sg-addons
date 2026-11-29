@@ -18,6 +18,10 @@ Native feature patches for [Swiftgram](https://github.com/Swiftgram/Telegram-iOS
 
 ## Features
 
+- **Swiftgram feature settings** are available in Full and Lite without a
+  subscription. Open **Settings → Swiftgram → Feature Settings** for session
+  backups, keyword filtering, the input toolbar, notification controls, app
+  icons, and screenshot badges.
 - **Ghost mode** hides read receipts, story views, online status, typing, and
   upload activity, with per-chat exceptions.
 - **Local message history** retains edits and deletions. **Save disappearing media**
