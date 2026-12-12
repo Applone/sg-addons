@@ -20,3 +20,4 @@ ui/deleted-message-archive.patch
 core/upstream-compatibility.patch
 build/xcode-27-test-runners.patch
 ui/remove-swiftgram-pro-subscription.patch
+ui/chat-snow.patch

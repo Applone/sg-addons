@@ -1,0 +1,330 @@
+diff --git a/Swiftgram/SGAdditionalCore/Sources/Settings.swift b/Swiftgram/SGAdditionalCore/Sources/Settings.swift
+index 368b8b70c9a01fbf1e9647030c0069eaaaefe78c..3f054240c16ff1b77fec781cb732d5d90dc87dfd 100644
+--- a/Swiftgram/SGAdditionalCore/Sources/Settings.swift
++++ b/Swiftgram/SGAdditionalCore/Sources/Settings.swift
+@@ -75,6 +75,7 @@ public struct AddonProfile: Codable {
+     public var saveEditHistory = false
+     public var localPremium = false
+     public var blockAds = false
++    public var chatSnow = false
+ 
+     public var hasHistoryCapture: Bool { saveEditHistory || archive.chats.values.contains { $0.history == true } }
+     public var hasDeletedCapture: Bool { saveDeleted || archive.chats.values.contains { $0.deleted == true } }
+@@ -83,7 +84,7 @@ public struct AddonProfile: Codable {
+     private enum CodingKeys: String, CodingKey {
+         case archive, ghostEnabled, hideRead, hideStories, hideOnline, hideTyping, hideUpload
+         case ghostExceptions, saveDeleted, dimDeleted, retentionDays, filtersEnabled, filters, localPremium,
+-            saveEditHistory, blockAds, saveDisappearing
++            saveEditHistory, blockAds, saveDisappearing, chatSnow
+     }
+     public init(from decoder: Decoder) throws {
+         let values = try decoder.container(keyedBy: CodingKeys.self)
+@@ -103,6 +104,7 @@ public struct AddonProfile: Codable {
+         filters = try values.decodeIfPresent([FilterRule].self, forKey: .filters) ?? []
+         saveEditHistory = try values.decodeIfPresent(Bool.self, forKey: .saveEditHistory) ?? false
+         localPremium = try values.decodeIfPresent(Bool.self, forKey: .localPremium) ?? false
++        chatSnow = try values.decodeIfPresent(Bool.self, forKey: .chatSnow) ?? false
+         blockAds = try values.decodeIfPresent(Bool.self, forKey: .blockAds) ?? false
+         try validate()
+     }
+@@ -147,7 +149,7 @@ public final class AddonSettings {
+     private func updateEnabled() {
+         enabled = profiles.values.contains {
+             $0.ghostEnabled || $0.hasDeletedCapture || $0.filtersEnabled || $0.localPremium || $0.hasHistoryCapture
+-                || $0.blockAds
++                || $0.blockAds || $0.chatSnow
+         }
+         retaining = profiles.values.contains(where: \.hasDeletedCapture)
+     }
+diff --git a/Swiftgram/SGAdditionalCore/Tests/Main.swift b/Swiftgram/SGAdditionalCore/Tests/Main.swift
+index c9cf53f7c68058bdde46669a6b06a1de673f4fc4..d6217d9d20fb594a9b116aeea2fa65c97068ed17 100644
+--- a/Swiftgram/SGAdditionalCore/Tests/Main.swift
++++ b/Swiftgram/SGAdditionalCore/Tests/Main.swift
+@@ -34,8 +34,15 @@ struct CheckCore {
+         CheckCore.require(
+             !AdditionalPrivacy.suppress(.read, account: "88", chat: "user:42"), "privacy account isolation")
+         var profile = AddonSettings.shared.profile("77")
++        CheckCore.require(!profile.chatSnow && !AddonProfile().chatSnow, "snow is off for legacy and new profiles")
++        profile.chatSnow = true
++        let savedProfile = try JSONDecoder().decode(AddonProfile.self, from: JSONEncoder().encode(profile))
++        CheckCore.require(savedProfile.chatSnow, "chat snow survives a profile round trip")
+         profile.ghostExceptions = ["user:42"]
+         try AddonSettings.shared.save(profile, account: "77")
++        CheckCore.require(
++            AddonSettings.shared.profile("77").chatSnow && !AddonSettings.shared.profile("88").chatSnow,
++            "chat snow is scoped to the selected account")
+         CheckCore.require(!AdditionalPrivacy.suppress(.read, account: "77", chat: "user:42"), "chat exception")
+         CheckCore.require(
+             AdditionalPrivacy.suppress(.online, account: "77", chat: "user:42"), "online applies to account")
+diff --git a/Swiftgram/SGNY/Sources/SGNY.swift b/Swiftgram/SGNY/Sources/SGNY.swift
+index a15481a47d08ffc034863b0e3af08417236dccf0..807ecbdaaf19ea99a86ad6b3d6f64b4c2a51407d 100644
+--- a/Swiftgram/SGNY/Sources/SGNY.swift
++++ b/Swiftgram/SGNY/Sources/SGNY.swift
+@@ -7,6 +7,14 @@ import SGSimpleSettings
+ 
+ class WallpaperNYNode: ASDisplayNode {
+     private var emitterLayer: CAEmitterLayer?
++    let chatSnow: Bool
++
++    init(chatSnow: Bool) {
++        self.chatSnow = chatSnow
++        super.init()
++        self.isUserInteractionEnabled = false
++        self.accessibilityElementsHidden = true
++    }
+     
+     func updateLayout(size: CGSize) {
+         if self.emitterLayer == nil {
+@@ -22,7 +30,7 @@ class WallpaperNYNode: ASDisplayNode {
+             particlesLayer.renderMode = .oldestLast
+ 
+             let cell1 = CAEmitterCell()
+-            switch SGSimpleSettings.shared.nyStyle {
++            switch self.chatSnow ? SGSimpleSettings.NYStyle.snow.rawValue : SGSimpleSettings.shared.nyStyle {
+                 case SGSimpleSettings.NYStyle.lightning.rawValue:
+                     // cell1.contents = generateTintedImage(image: UIImage(bundleImageName: "SwiftgramContextMenu"), color: .white)
+                     if let image = UIImage(bundleImageName: "SwiftgramContextMenu") {
+@@ -49,6 +57,16 @@ class WallpaperNYNode: ASDisplayNode {
+             cell1.spinRange = 57.2 * (.pi / 180.0)
+             cell1.color = UIColor.white.withAlphaComponent(0.58).cgColor
+ //            cell1.alphaRange = -0.2
++            if self.chatSnow {
++                particlesLayer.emitterShape = .line
++                cell1.emissionLongitude = .pi / 2
++                cell1.emissionRange = .pi / 12
++                cell1.velocity = 50
++                cell1.velocityRange = 15
++                cell1.scaleRange = 0.025
++                cell1.lifetime = 32
++                cell1.xAcceleration = 0
++            }
+             if ProcessInfo.processInfo.isLowPowerModeEnabled || UIAccessibility.isReduceMotionEnabled {
+                 cell1.birthRate = cell1.birthRate / 3
+             }
+@@ -56,15 +74,13 @@ class WallpaperNYNode: ASDisplayNode {
+         }
+         
+         if let emitterLayer = self.emitterLayer {
+-            var emitterWidthK: CGFloat = 1.5
+-            switch SGSimpleSettings.shared.nyStyle {
+-                case SGSimpleSettings.NYStyle.lightning.rawValue:
+-                    emitterWidthK = 1.5
+-                default:
+-                    break
++            if self.chatSnow {
++                emitterLayer.emitterPosition = CGPoint(x: size.width / 2, y: -5)
++                emitterLayer.emitterSize = CGSize(width: size.width, height: 0)
++            } else {
++                emitterLayer.emitterPosition = CGPoint(x: 0.0, y: -size.height / 8.0)
++                emitterLayer.emitterSize = CGSize(width: size.width * 1.5, height: size.height)
+             }
+-            emitterLayer.emitterPosition = CGPoint(x: 0.0, y: -size.height / 8.0)
+-            emitterLayer.emitterSize = CGSize(width: size.width * emitterWidthK, height: size.height)
+             emitterLayer.frame = CGRect(x: 0.0, y: 0.0, width: size.width, height: size.height)
+         }
+     }
+diff --git a/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift b/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift
+index 75fed8c60709c97afc77540e66f258384023863c..ac6562bbeb31e73449b8aed554cac78bfe0ac6d4 100644
+--- a/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift
++++ b/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift
+@@ -28,7 +28,7 @@ import UndoUI
+ 
+ private enum SGControllerSection: Int32, SGItemListSection {
+     case search
+-    case additionalAccount, additionalGhost, additionalHistory, additionalFilters, additionalAds, additionalPremium, additionalAbout
++    case additionalAccount, additionalGhost, additionalHistory, additionalFilters, additionalAppearance, additionalAds, additionalPremium, additionalAbout
+     case trending
+     case features
+     case content
+@@ -60,6 +60,7 @@ private enum SGBoolSetting: String {
+     case additionalDimDeleted
+     case additionalSaveEditHistory
+     case additionalFiltersEnabled
++    case additionalChatSnow
+     case additionalBlockAds
+     case additionalLocalPremium
+ 
+@@ -200,6 +201,8 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
+     entries.append(.header(id: id.count, section: .additionalFilters, text: text("Filters"), badge: nil))
+     entries.append(.toggle(id: id.count, section: .additionalFilters, settingName: .additionalFiltersEnabled, value: profile.filtersEnabled, text: text("filtersEnabled"), enabled: true))
+     entries.append(.disclosure(id: id.count, section: .additionalFilters, link: .additionalFilters, text: text("EditFilters")))
++    entries.append(.header(id: id.count, section: .additionalAppearance, text: text("Appearance"), badge: nil))
++    entries.append(.toggle(id: id.count, section: .additionalAppearance, settingName: .additionalChatSnow, value: profile.chatSnow, text: text("chatSnow"), enabled: true))
+     entries.append(.header(id: id.count, section: .additionalAds, text: text("Ads"), badge: nil))
+     entries.append(.toggle(id: id.count, section: .additionalAds, settingName: .additionalBlockAds, value: profile.blockAds, text: text("blockAds"), enabled: true))
+     entries.append(.notice(id: id.count, section: .additionalAds, text: text("AdsNotice")))
+@@ -436,7 +439,7 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
+             return
+         }
+         switch setting {
+-        case .additionalSaveDisappearing, .additionalGhostEnabled, .additionalHideRead, .additionalHideStories, .additionalHideOnline, .additionalHideTyping, .additionalHideUpload, .additionalSaveDeleted, .additionalDimDeleted, .additionalSaveEditHistory, .additionalFiltersEnabled, .additionalBlockAds, .additionalLocalPremium: break
++        case .additionalSaveDisappearing, .additionalGhostEnabled, .additionalHideRead, .additionalHideStories, .additionalHideOnline, .additionalHideTyping, .additionalHideUpload, .additionalSaveDeleted, .additionalDimDeleted, .additionalSaveEditHistory, .additionalFiltersEnabled, .additionalChatSnow, .additionalBlockAds, .additionalLocalPremium: break
+         case .hidePhoneInSettings:
+             SGSimpleSettings.shared.hidePhoneInSettings = value
+             askForRestart?()
+@@ -905,6 +908,7 @@ private extension SGBoolSetting {
+         case .additionalDimDeleted: return \AddonProfile.dimDeleted
+         case .additionalSaveEditHistory: return \AddonProfile.saveEditHistory
+         case .additionalFiltersEnabled: return \AddonProfile.filtersEnabled
++        case .additionalChatSnow: return \AddonProfile.chatSnow
+         case .additionalBlockAds: return \AddonProfile.blockAds
+         case .additionalLocalPremium: return \AddonProfile.localPremium
+         default: return nil
+diff --git a/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings b/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings
+index e535730a9998247c03a3c335b6ba2e9b4c83d43f..2ee3574eb9b98a6d0d73e9176201148c66682e5d 100644
+--- a/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings
++++ b/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings
+@@ -373,3 +373,5 @@
+ "Additional.ArchiveClearAccountNotice" = "Clear deleted messages and edit history for this account?";
+ "Additional.ArchiveNoResults" = "No matching messages.";
+ "Additional.ArchiveCacheMiss" = "This attachment is no longer in Telegram’s cache.";
++"Additional.Appearance" = "Appearance";
++"Additional.chatSnow" = "Falling snow in chats";
+diff --git a/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings b/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings
+index ac4014f556c0c6fe0a3b0fca54476fd80b1c6d2c..1dbccc43e13ce7b33a6026c1758ecafc93671946 100644
+--- a/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings
++++ b/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings
+@@ -365,3 +365,5 @@
+ "Additional.ArchiveClearAccountNotice" = "Очистить удалённые сообщения и историю изменений этого аккаунта?";
+ "Additional.ArchiveNoResults" = "Сообщения не найдены.";
+ "Additional.ArchiveCacheMiss" = "Этого вложения больше нет в кэше Telegram.";
++"Additional.Appearance" = "Оформление";
++"Additional.chatSnow" = "Падающий снег в чатах";
+diff --git a/submodules/TelegramUI/Sources/ChatController.swift b/submodules/TelegramUI/Sources/ChatController.swift
+index 4a6ce4f7337fc76b5900c22b8434f6fe876288bc..d409602077fef55a3de596ae8b1f3f14638c2ed9 100644
+--- a/submodules/TelegramUI/Sources/ChatController.swift
++++ b/submodules/TelegramUI/Sources/ChatController.swift
+@@ -730,14 +730,15 @@ public final class ChatControllerImpl: TelegramBaseController, ChatController, G
+         self.forcedWallpaper = params?.forcedWallpaper
+         self.hideTopPanels = params?.hideTopPanels ?? false
+ 
+-        var useSharedAnimationPhase = false
+-        switch mode {
+-        case .standard(.default):
+-            useSharedAnimationPhase = true
+-        default:
+-            break
++        let isStandardChat: Bool
++        if case .standard(.default) = mode {
++            isStandardChat = true
++        } else {
++            isStandardChat = false
+         }
+-        self.chatBackgroundNode = createWallpaperBackgroundNode(context: context, forChatDisplay: true, useSharedAnimationPhase: useSharedAnimationPhase)
++        self.chatBackgroundNode = createWallpaperBackgroundNode(
++            context: context, forChatDisplay: true, useSharedAnimationPhase: isStandardChat, supportsChatSnow: isStandardChat
++        )
+         self.wallpaperReady.set(self.chatBackgroundNode.isReady)
+         
+         var presentationData = context.sharedContext.currentPresentationData.with { $0 }
+diff --git a/submodules/WallpaperBackgroundNode/BUILD b/submodules/WallpaperBackgroundNode/BUILD
+index c9ab85d020b2c819048a056c9934243b0fe0b349..3cce974462c1fe8fe18505c56bf1d53f3b0fa59f 100644
+--- a/submodules/WallpaperBackgroundNode/BUILD
++++ b/submodules/WallpaperBackgroundNode/BUILD
+@@ -41,6 +41,7 @@ apple_resource_bundle(
+ )
+ 
+ sgdeps = [
++    "//Swiftgram/SGAdditionalCore:SGAdditionalCore",
+     "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
+ ]
+ 
+diff --git a/submodules/WallpaperBackgroundNode/Sources/WallpaperBackgroundNode.swift b/submodules/WallpaperBackgroundNode/Sources/WallpaperBackgroundNode.swift
+index 98d18c6e95e3de300616c70a6c6a1bdb982c56a7..43f890b2b1fa4cea1d36f8118cabbf2bc309349a 100644
+--- a/submodules/WallpaperBackgroundNode/Sources/WallpaperBackgroundNode.swift
++++ b/submodules/WallpaperBackgroundNode/Sources/WallpaperBackgroundNode.swift
+@@ -1,3 +1,4 @@
++import SGAdditionalCore
+ import SGSimpleSettings
+ import Foundation
+ import UIKit
+@@ -1183,7 +1184,53 @@ public final class WallpaperBackgroundNodeImpl: ASDisplayNode, WallpaperBackgrou
+     }
+     
+     // MARK: Swiftgram
++    private let supportsChatSnow: Bool
+     private var NYNode: WallpaperNYNode?
++
++    override public func didEnterHierarchy() {
++        super.didEnterHierarchy()
++        guard self.supportsChatSnow else { return }
++        for name in [Notification.Name("SGASettingsDidChange"), UIAccessibility.reduceMotionStatusDidChangeNotification] {
++            NotificationCenter.default.addObserver(self, selector: #selector(self.chatSnowChanged(_:)), name: name, object: nil)
++        }
++        self.updateWallpaperEffect()
++    }
++
++    override public func didExitHierarchy() {
++        super.didExitHierarchy()
++        guard self.supportsChatSnow else { return }
++        NotificationCenter.default.removeObserver(self, name: Notification.Name("SGASettingsDidChange"), object: nil)
++        NotificationCenter.default.removeObserver(self, name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
++        self.NYNode?.removeFromSupernode()
++        self.NYNode = nil
++    }
++
++    @objc private func chatSnowChanged(_ notification: Notification) {
++        self.updateWallpaperEffect()
++    }
++
++    private func updateWallpaperEffect() {
++        let snow = self.supportsChatSnow && AddonSettings.shared.profile(additionalAccountKey(self.context.account.peerId)).chatSnow
++        let enabled = snow ? !UIAccessibility.isReduceMotionEnabled : SGSimpleSettings.shared.isNYEnabled
++        if !enabled || self.NYNode?.chatSnow != snow {
++            self.NYNode?.removeFromSupernode()
++            self.NYNode = nil
++        }
++        guard enabled else { return }
++        if self.NYNode == nil {
++            let node = WallpaperNYNode(chatSnow: snow)
++            self.addSubnode(node)
++            self.NYNode = node
++        }
++        if let (size, _) = self.validLayout {
++            self.layoutWallpaperEffect(size: size)
++        }
++    }
++
++    private func layoutWallpaperEffect(size: CGSize) {
++        self.NYNode?.frame = CGRect(origin: .zero, size: size)
++        self.NYNode?.updateLayout(size: size)
++    }
+     //
+ 
+     private var imageContentMode: UIView.ContentMode {
+@@ -1222,7 +1269,8 @@ public final class WallpaperBackgroundNodeImpl: ASDisplayNode, WallpaperBackgrou
+         return self._isReady.get()
+     }
+ 
+-    init(context: AccountContext, useSharedAnimationPhase: Bool) {
++    init(context: AccountContext, useSharedAnimationPhase: Bool, supportsChatSnow: Bool) {
++        self.supportsChatSnow = supportsChatSnow
+         self.context = context
+         self.useSharedAnimationPhase = useSharedAnimationPhase
+         self.imageContentMode = .scaleAspectFill
+@@ -1865,9 +1913,12 @@ public final class WallpaperBackgroundNodeImpl: ASDisplayNode, WallpaperBackgrou
+                 
+         if isFirstLayout && !self.frame.isEmpty {
+             self.updateScale()
+-            /* MARK: Swiftgram */ if SGSimpleSettings.shared.isNYEnabled && self.NYNode == nil { let nYNode = WallpaperNYNode(); self.addSubnode(nYNode); self.NYNode = nYNode }
+         }
+-        /* MARK: Swiftgram */ self.NYNode?.frame = CGRect(origin: CGPoint(), size: size); self.NYNode?.updateLayout(size: size)
++        if isFirstLayout && !self.supportsChatSnow {
++            self.updateWallpaperEffect()
++        } else {
++            self.layoutWallpaperEffect(size: size)
++        }
+     }
+ 
+     private var isAnimating = false
+@@ -2075,8 +2126,8 @@ private protocol WallpaperComponentView: AnyObject {
+     func update(size: CGSize, transition: ContainedViewLayoutTransition)
+ }
+ 
+-public func createWallpaperBackgroundNode(context: AccountContext, forChatDisplay: Bool, useSharedAnimationPhase: Bool = false) -> WallpaperBackgroundNode {
+-    return WallpaperBackgroundNodeImpl(context: context, useSharedAnimationPhase: useSharedAnimationPhase)
++public func createWallpaperBackgroundNode(context: AccountContext, forChatDisplay: Bool, useSharedAnimationPhase: Bool = false, supportsChatSnow: Bool = false) -> WallpaperBackgroundNode {
++    return WallpaperBackgroundNodeImpl(context: context, useSharedAnimationPhase: useSharedAnimationPhase, supportsChatSnow: supportsChatSnow)
+ }
+ 
+ private extension StarGift {
