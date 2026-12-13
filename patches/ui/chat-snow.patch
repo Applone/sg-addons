@@ -1,33 +1,46 @@
 diff --git a/Swiftgram/SGAdditionalCore/Sources/Settings.swift b/Swiftgram/SGAdditionalCore/Sources/Settings.swift
-index 368b8b70c9a01fbf1e9647030c0069eaaaefe78c..3f054240c16ff1b77fec781cb732d5d90dc87dfd 100644
+index 368b8b70c9a01fbf1e9647030c0069eaaaefe78c..5341917b6cef79dacc3c71f76f06d716264e00dc 100644
 --- a/Swiftgram/SGAdditionalCore/Sources/Settings.swift
 +++ b/Swiftgram/SGAdditionalCore/Sources/Settings.swift
-@@ -75,6 +75,7 @@ public struct AddonProfile: Codable {
+@@ -75,6 +75,12 @@ public struct AddonProfile: Codable {
      public var saveEditHistory = false
      public var localPremium = false
      public var blockAds = false
-+    public var chatSnow = false
++    fileprivate var chatSnowOverride: Bool?
++    fileprivate var inheritedChatSnow = false
++    public var chatSnow: Bool {
++        get { chatSnowOverride ?? inheritedChatSnow }
++        set { chatSnowOverride = newValue }
++    }
  
      public var hasHistoryCapture: Bool { saveEditHistory || archive.chats.values.contains { $0.history == true } }
      public var hasDeletedCapture: Bool { saveDeleted || archive.chats.values.contains { $0.deleted == true } }
-@@ -83,7 +84,7 @@ public struct AddonProfile: Codable {
+@@ -83,7 +89,7 @@ public struct AddonProfile: Codable {
      private enum CodingKeys: String, CodingKey {
          case archive, ghostEnabled, hideRead, hideStories, hideOnline, hideTyping, hideUpload
          case ghostExceptions, saveDeleted, dimDeleted, retentionDays, filtersEnabled, filters, localPremium,
 -            saveEditHistory, blockAds, saveDisappearing
-+            saveEditHistory, blockAds, saveDisappearing, chatSnow
++            saveEditHistory, blockAds, saveDisappearing, chatSnowOverride
      }
      public init(from decoder: Decoder) throws {
          let values = try decoder.container(keyedBy: CodingKeys.self)
-@@ -103,6 +104,7 @@ public struct AddonProfile: Codable {
+@@ -103,6 +109,15 @@ public struct AddonProfile: Codable {
          filters = try values.decodeIfPresent([FilterRule].self, forKey: .filters) ?? []
          saveEditHistory = try values.decodeIfPresent(Bool.self, forKey: .saveEditHistory) ?? false
          localPremium = try values.decodeIfPresent(Bool.self, forKey: .localPremium) ?? false
-+        chatSnow = try values.decodeIfPresent(Bool.self, forKey: .chatSnow) ?? false
++        chatSnowOverride = try values.decodeIfPresent(Bool.self, forKey: .chatSnowOverride)
++        if chatSnowOverride == nil {
++            // The first snow release wrote false even for accounts that never touched the switch.
++            enum LegacyKeys: String, CodingKey { case chatSnow }
++            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
++            if try legacy.decodeIfPresent(Bool.self, forKey: .chatSnow) == true {
++                chatSnowOverride = true
++            }
++        }
          blockAds = try values.decodeIfPresent(Bool.self, forKey: .blockAds) ?? false
          try validate()
      }
-@@ -147,7 +149,7 @@ public final class AddonSettings {
+@@ -147,7 +162,7 @@ public final class AddonSettings {
      private func updateEnabled() {
          enabled = profiles.values.contains {
              $0.ghostEnabled || $0.hasDeletedCapture || $0.filtersEnabled || $0.localPremium || $0.hasHistoryCapture
@@ -36,11 +49,36 @@ index 368b8b70c9a01fbf1e9647030c0069eaaaefe78c..3f054240c16ff1b77fec781cb732d5d9
          }
          retaining = profiles.values.contains(where: \.hasDeletedCapture)
      }
+@@ -169,7 +184,12 @@ public final class AddonSettings {
+     public func profile(_ account: String?) -> AddonProfile {
+         lock.lock()
+         defer { lock.unlock() }
+-        return profiles[account ?? "default"] ?? profiles["default"] ?? AddonProfile()
++        let fallback = profiles["default"] ?? AddonProfile()
++        guard let account, account != "default" else { return fallback }
++        var profile = profiles[account] ?? fallback
++        profile.chatSnowOverride = profiles[account]?.chatSnowOverride
++        profile.inheritedChatSnow = fallback.chatSnow
++        return profile
+     }
+     public func version() -> Int {
+         lock.lock()
+@@ -181,7 +201,9 @@ public final class AddonSettings {
+         lock.lock()
+         defer { lock.unlock() }
+         var next = profiles
+-        next[account ?? "default"] = profile
++        var stored = profile
++        stored.inheritedChatSnow = false
++        next[account ?? "default"] = stored
+         let bytes = try JSONEncoder().encode(next)
+         defaults.set(bytes, forKey: "profiles")
+         profiles = next
 diff --git a/Swiftgram/SGAdditionalCore/Tests/Main.swift b/Swiftgram/SGAdditionalCore/Tests/Main.swift
-index c9cf53f7c68058bdde46669a6b06a1de673f4fc4..d6217d9d20fb594a9b116aeea2fa65c97068ed17 100644
+index c9cf53f7c68058bdde46669a6b06a1de673f4fc4..d8f521907ffcfaf28d306f8cf11335b2c8dc5ecd 100644
 --- a/Swiftgram/SGAdditionalCore/Tests/Main.swift
 +++ b/Swiftgram/SGAdditionalCore/Tests/Main.swift
-@@ -34,8 +34,15 @@ struct CheckCore {
+@@ -34,12 +34,43 @@ struct CheckCore {
          CheckCore.require(
              !AdditionalPrivacy.suppress(.read, account: "88", chat: "user:42"), "privacy account isolation")
          var profile = AddonSettings.shared.profile("77")
@@ -56,11 +94,39 @@ index c9cf53f7c68058bdde46669a6b06a1de673f4fc4..d6217d9d20fb594a9b116aeea2fa65c9
          CheckCore.require(!AdditionalPrivacy.suppress(.read, account: "77", chat: "user:42"), "chat exception")
          CheckCore.require(
              AdditionalPrivacy.suppress(.online, account: "77", chat: "user:42"), "online applies to account")
+         CheckCore.require(!AdditionalPrivacy.suppress(.cancel, account: "77"), "cancel is transmitted")
++        let oldSnow = try JSONDecoder().decode(AddonProfile.self, from: Data(#"{"chatSnow":true}"#.utf8))
++        CheckCore.require(oldSnow.chatSnow, "legacy opt-in is retained")
++        let oldAccount = try JSONDecoder().decode(AddonProfile.self, from: Data(#"{"chatSnow":false}"#.utf8))
++        try AddonSettings.shared.save(oldAccount, account: "89")
++        var snowDefault = AddonSettings.shared.profile(nil)
++        snowDefault.chatSnow = true
++        try AddonSettings.shared.save(snowDefault, account: nil)
++        CheckCore.require(AddonSettings.shared.profile("88").chatSnow, "unrelated account settings inherit snow")
++        CheckCore.require(AddonSettings.shared.profile("89").chatSnow, "legacy false follows default snow")
++        var snowAccount = AddonSettings.shared.profile("88")
++        snowAccount.blockAds = true
++        try AddonSettings.shared.save(snowAccount, account: "88")
++        snowDefault.chatSnow = false
++        try AddonSettings.shared.save(snowDefault, account: nil)
++        CheckCore.require(!AddonSettings.shared.profile("88").chatSnow, "saving another setting keeps inheritance")
++        CheckCore.require(AddonSettings.shared.profile("77").chatSnow, "explicit snow survives default changes")
++        snowAccount.chatSnow = false
++        let disabled = try JSONDecoder().decode(AddonProfile.self, from: JSONEncoder().encode(snowAccount))
++        try AddonSettings.shared.save(disabled, account: "88")
++        snowDefault.chatSnow = true
++        try AddonSettings.shared.save(snowDefault, account: nil)
++        CheckCore.require(!AddonSettings.shared.profile("88").chatSnow, "explicit opt-out survives a reload")
++        snowDefault.chatSnow = false
++        try AddonSettings.shared.save(snowDefault, account: nil)
+         try LocalSavedTagChecks.run()
+         try AdsChecks.run(defaults: defaults)
+         ArchiveSessionChecks.run()
 diff --git a/Swiftgram/SGNY/Sources/SGNY.swift b/Swiftgram/SGNY/Sources/SGNY.swift
-index a15481a47d08ffc034863b0e3af08417236dccf0..807ecbdaaf19ea99a86ad6b3d6f64b4c2a51407d 100644
+index a15481a47d08ffc034863b0e3af08417236dccf0..31fe458cc3b9f82b3ee3122a17ea667952b9dfbd 100644
 --- a/Swiftgram/SGNY/Sources/SGNY.swift
 +++ b/Swiftgram/SGNY/Sources/SGNY.swift
-@@ -7,6 +7,14 @@ import SGSimpleSettings
+@@ -7,8 +7,57 @@ import SGSimpleSettings
  
  class WallpaperNYNode: ASDisplayNode {
      private var emitterLayer: CAEmitterLayer?
@@ -73,56 +139,51 @@ index a15481a47d08ffc034863b0e3af08417236dccf0..807ecbdaaf19ea99a86ad6b3d6f64b4c
 +        self.accessibilityElementsHidden = true
 +    }
      
-     func updateLayout(size: CGSize) {
-         if self.emitterLayer == nil {
-@@ -22,7 +30,7 @@ class WallpaperNYNode: ASDisplayNode {
-             particlesLayer.renderMode = .oldestLast
- 
-             let cell1 = CAEmitterCell()
--            switch SGSimpleSettings.shared.nyStyle {
-+            switch self.chatSnow ? SGSimpleSettings.NYStyle.snow.rawValue : SGSimpleSettings.shared.nyStyle {
-                 case SGSimpleSettings.NYStyle.lightning.rawValue:
-                     // cell1.contents = generateTintedImage(image: UIImage(bundleImageName: "SwiftgramContextMenu"), color: .white)
-                     if let image = UIImage(bundleImageName: "SwiftgramContextMenu") {
-@@ -49,6 +57,16 @@ class WallpaperNYNode: ASDisplayNode {
-             cell1.spinRange = 57.2 * (.pi / 180.0)
-             cell1.color = UIColor.white.withAlphaComponent(0.58).cgColor
- //            cell1.alphaRange = -0.2
-+            if self.chatSnow {
-+                particlesLayer.emitterShape = .line
-+                cell1.emissionLongitude = .pi / 2
-+                cell1.emissionRange = .pi / 12
-+                cell1.velocity = 50
-+                cell1.velocityRange = 15
-+                cell1.scaleRange = 0.025
-+                cell1.lifetime = 32
-+                cell1.xAcceleration = 0
-+            }
-             if ProcessInfo.processInfo.isLowPowerModeEnabled || UIAccessibility.isReduceMotionEnabled {
-                 cell1.birthRate = cell1.birthRate / 3
-             }
-@@ -56,15 +74,13 @@ class WallpaperNYNode: ASDisplayNode {
-         }
-         
-         if let emitterLayer = self.emitterLayer {
--            var emitterWidthK: CGFloat = 1.5
--            switch SGSimpleSettings.shared.nyStyle {
--                case SGSimpleSettings.NYStyle.lightning.rawValue:
--                    emitterWidthK = 1.5
--                default:
--                    break
-+            if self.chatSnow {
-+                emitterLayer.emitterPosition = CGPoint(x: size.width / 2, y: -5)
-+                emitterLayer.emitterSize = CGSize(width: size.width, height: 0)
++    private var snowSize: CGSize = .zero
++
++    private func updateChatSnow(size: CGSize) {
++        guard size != self.snowSize, size.width > 0, size.height > 0 else { return }
++        self.snowSize = size
++        self.layer.masksToBounds = true
++        self.layer.sublayers?.forEach { $0.removeFromSuperlayer() }
++
++        let image = UIImage(bundleImageName: "SGSnowflake")?.cgImage
++        let areaPerFlake: CGFloat = ProcessInfo.processInfo.isLowPowerModeEnabled ? 12000 : 6000
++        let count = min(120, max(12, Int(size.width * size.height / areaPerFlake)))
++        for index in 0 ..< count {
++            let flake = CALayer()
++            let diameter = CGFloat.random(in: 6 ... 13)
++            flake.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
++            if let image {
++                flake.contents = image
 +            } else {
-+                emitterLayer.emitterPosition = CGPoint(x: 0.0, y: -size.height / 8.0)
-+                emitterLayer.emitterSize = CGSize(width: size.width * 1.5, height: size.height)
-             }
--            emitterLayer.emitterPosition = CGPoint(x: 0.0, y: -size.height / 8.0)
--            emitterLayer.emitterSize = CGSize(width: size.width * emitterWidthK, height: size.height)
-             emitterLayer.frame = CGRect(x: 0.0, y: 0.0, width: size.width, height: size.height)
-         }
-     }
++                flake.cornerRadius = diameter / 2
++                flake.backgroundColor = UIColor.white.cgColor
++            }
++            flake.opacity = Float.random(in: 0.55 ... 0.9)
++            self.layer.addSublayer(flake)
++
++            let x = CGFloat.random(in: 0 ... size.width)
++            let drift = CGFloat.random(in: -30 ... 30)
++            let fall = CABasicAnimation(keyPath: "position")
++            fall.fromValue = CGPoint(x: x, y: -diameter)
++            fall.toValue = CGPoint(x: x + drift, y: size.height + diameter)
++            fall.duration = Double((size.height + 2 * diameter) / (diameter * 6))
++            fall.repeatCount = .infinity
++            // Start across the whole wallpaper, including the first frame after opening a chat.
++            fall.timeOffset = fall.duration * (Double(index) + 0.5) / Double(count)
++            flake.add(fall, forKey: "snow")
++        }
++    }
++
+     func updateLayout(size: CGSize) {
++        if self.chatSnow {
++            self.updateChatSnow(size: size)
++            return
++        }
+         if self.emitterLayer == nil {
+             let particlesLayer = CAEmitterLayer()
+             self.emitterLayer = particlesLayer
 diff --git a/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift b/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift
 index 75fed8c60709c97afc77540e66f258384023863c..ac6562bbeb31e73449b8aed554cac78bfe0ac6d4 100644
 --- a/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift

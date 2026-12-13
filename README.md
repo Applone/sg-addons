@@ -23,8 +23,8 @@ Native feature patches for [Swiftgram](https://github.com/Swiftgram/Telegram-iOS
   backups, keyword filtering, the input toolbar, notification controls, app
   icons, and screenshot badges.
 - **Falling snow in chats** animates the wallpaper behind messages. Enable it
-  under **Additional functions → Appearance** for all accounts or a selected
-  account. The effect respects iOS Reduce Motion.
+  under **Additional functions → Appearance**. Accounts inherit Default snow
+  until you change their snow switch. The effect respects iOS Reduce Motion.
 - **Ghost mode** hides read receipts, story views, online status, typing, and
   upload activity, with per-chat exceptions.
 - **Local message history** retains edits and deletions. **Save disappearing media**
