@@ -1,0 +1,45 @@
+diff --git a/Swiftgram/SGGHSettings/Sources/SGGHSettings.swift b/Swiftgram/SGGHSettings/Sources/SGGHSettings.swift
+index 750943d2..f44269ad 100644
+--- a/Swiftgram/SGGHSettings/Sources/SGGHSettings.swift
++++ b/Swiftgram/SGGHSettings/Sources/SGGHSettings.swift
+@@ -38,7 +38,8 @@ enum SGGHFetchError: Error {
+ func fetchSGGHSettings(locale: String) async throws -> SGGHSettings {
+     let baseURL = "https://raw.githubusercontent.com/Swiftgram/settings/refs/heads/main"
+     var candidates: [String] = []
+-    if let buildNumber = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
++    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
++        let buildNumber = version.split(separator: ".").prefix(3).joined(separator: ".")
+         if locale != "en" {
+             candidates.append("\(buildNumber)_\(locale).json")
+         }
+diff --git a/Swiftgram/SGSettingsUI/Sources/AdditionalForms.swift b/Swiftgram/SGSettingsUI/Sources/AdditionalForms.swift
+index 617a9e78..8ead23e7 100644
+--- a/Swiftgram/SGSettingsUI/Sources/AdditionalForms.swift
++++ b/Swiftgram/SGSettingsUI/Sources/AdditionalForms.swift
+@@ -280,10 +280,13 @@ func additionalDiagnosticsController(context: AccountContext) -> ViewController
+     model.entries = { _ in
+         [
+             AdditionalFormEntry(
+-                stableId: 0, section: 0, kind: .notice, title: MessageArchive.shared.status() ?? "Message archive ready"
++                stableId: 0, section: 0, kind: .notice,
++                title: "Swiftgram " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—")),
++            AdditionalFormEntry(
++                stableId: 1, section: 0, kind: .notice, title: MessageArchive.shared.status() ?? "Message archive ready"
+             ),
+             AdditionalFormEntry(
+-                stableId: 1, section: 1, kind: .notice,
++                stableId: 2, section: 1, kind: .notice,
+                 title: UserDefaults.standard.string(forKey: "SwiftgramAddonStorageStatus")
+                     ?? "Storage status unavailable"),
+         ]
+diff --git a/versions.json b/versions.json
+index fc786938..8bb46636 100644
+--- a/versions.json
++++ b/versions.json
+@@ -1,5 +1,5 @@
+ {
+-    "app": "13.2.1",
++    "app": "13.2.1.1",
+     "xcode": "27.1",
+     "deploy_xcode": "27.1",
+     "bazel": "9.2.0:dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6",

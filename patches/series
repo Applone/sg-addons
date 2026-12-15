@@ -21,3 +21,6 @@ core/upstream-compatibility.patch
 build/xcode-27-test-runners.patch
 ui/remove-swiftgram-pro-subscription.patch
 ui/chat-snow.patch
+core/forward-retained-messages.patch
+build/addon-version.patch
+core/local-content-restrictions.patch

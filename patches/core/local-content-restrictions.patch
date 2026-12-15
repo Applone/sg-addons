@@ -1,0 +1,848 @@
+diff --git a/Swiftgram/SGAdditionalCore/Sources/Settings.swift b/Swiftgram/SGAdditionalCore/Sources/Settings.swift
+index 5341917b..5599111f 100644
+--- a/Swiftgram/SGAdditionalCore/Sources/Settings.swift
++++ b/Swiftgram/SGAdditionalCore/Sources/Settings.swift
+@@ -57,6 +57,25 @@ public enum SettingsError: LocalizedError {
+     }
+ }
+ 
++public struct ContentPolicy: Codable, Equatable {
++    public var unlockIOS = true
++    public var unlockAdditionalPlatforms = true
++    public var unlockAllPlatforms = true
++    public var showSensitive = true
++    public var diagnostics = false
++
++    public init() {}
++
++    // A compound rule can still apply through another platform the user left enabled.
++    public func blocks(_ platforms: String, on platform: String, additional: [String]) -> Bool {
++        platforms.split(separator: "-").contains { component in
++            if component == "all" { return !unlockAllPlatforms }
++            if component == platform { return platform != "ios" || !unlockIOS }
++            return !unlockAdditionalPlatforms && additional.contains(String(component))
++        }
++    }
++}
++
+ public struct AddonProfile: Codable {
+     public var ghostEnabled = false
+     public var hideRead = true
+@@ -75,6 +94,12 @@ public struct AddonProfile: Codable {
+     public var saveEditHistory = false
+     public var localPremium = false
+     public var blockAds = false
++    fileprivate var contentOverride: ContentPolicy?
++    fileprivate var inheritedContent = ContentPolicy()
++    public var content: ContentPolicy {
++        get { contentOverride ?? inheritedContent }
++        set { contentOverride = newValue }
++    }
+     fileprivate var chatSnowOverride: Bool?
+     fileprivate var inheritedChatSnow = false
+     public var chatSnow: Bool {
+@@ -89,7 +114,7 @@ public struct AddonProfile: Codable {
+     private enum CodingKeys: String, CodingKey {
+         case archive, ghostEnabled, hideRead, hideStories, hideOnline, hideTyping, hideUpload
+         case ghostExceptions, saveDeleted, dimDeleted, retentionDays, filtersEnabled, filters, localPremium,
+-            saveEditHistory, blockAds, saveDisappearing, chatSnowOverride
++            saveEditHistory, blockAds, saveDisappearing, chatSnowOverride, contentOverride
+     }
+     public init(from decoder: Decoder) throws {
+         let values = try decoder.container(keyedBy: CodingKeys.self)
+@@ -109,6 +134,7 @@ public struct AddonProfile: Codable {
+         filters = try values.decodeIfPresent([FilterRule].self, forKey: .filters) ?? []
+         saveEditHistory = try values.decodeIfPresent(Bool.self, forKey: .saveEditHistory) ?? false
+         localPremium = try values.decodeIfPresent(Bool.self, forKey: .localPremium) ?? false
++        contentOverride = try values.decodeIfPresent(ContentPolicy.self, forKey: .contentOverride)
+         chatSnowOverride = try values.decodeIfPresent(Bool.self, forKey: .chatSnowOverride)
+         if chatSnowOverride == nil {
+             // The first snow release wrote false even for accounts that never touched the switch.
+@@ -187,6 +213,8 @@ public final class AddonSettings {
+         let fallback = profiles["default"] ?? AddonProfile()
+         guard let account, account != "default" else { return fallback }
+         var profile = profiles[account] ?? fallback
++        profile.contentOverride = profiles[account]?.contentOverride
++        profile.inheritedContent = fallback.content
+         profile.chatSnowOverride = profiles[account]?.chatSnowOverride
+         profile.inheritedChatSnow = fallback.chatSnow
+         return profile
+diff --git a/Swiftgram/SGAdditionalCore/Tests/ContentChecks.swift b/Swiftgram/SGAdditionalCore/Tests/ContentChecks.swift
+new file mode 100644
+index 00000000..c6e58f7d
+--- /dev/null
++++ b/Swiftgram/SGAdditionalCore/Tests/ContentChecks.swift
+@@ -0,0 +1,37 @@
++import Foundation
++
++enum ContentChecks {
++    static func run() throws {
++        let settings = AddonSettings.shared
++        var standard = settings.profile(nil)
++        let original = standard
++        var policy = standard.content
++        CheckCore.require(policy.showSensitive && !policy.diagnostics, "legacy content defaults")
++        for target in ["ios", "ios-android", "android", "all"] {
++            CheckCore.require(!policy.blocks(target, on: "ios", additional: ["android"]), "local unlock for " + target)
++        }
++        policy.unlockAllPlatforms = false
++        CheckCore.require(policy.blocks("all", on: "ios", additional: []), "universal rule restored")
++        CheckCore.require(!policy.blocks("ios", on: "ios", additional: ["ios"]), "duplicate iOS marker")
++        policy.unlockAdditionalPlatforms = false
++        CheckCore.require(
++            policy.blocks("ios-android", on: "ios", additional: ["android"]), "additional platform applies")
++        CheckCore.require(
++            !policy.blocks("ios-android", on: "ios", additional: []), "other platform alone never applies")
++        policy.unlockIOS = false
++        CheckCore.require(policy.blocks("android-ios", on: "ios", additional: []), "compound iOS rule")
++        CheckCore.require(!policy.blocks("bios", on: "ios", additional: []), "match whole platform identifiers")
++        standard.content = policy
++        try settings.save(standard, account: nil)
++        var account = settings.profile("88")
++        CheckCore.require(account.content == policy, "existing account inherits the default policy")
++        account.content.unlockIOS = true
++        account.content.diagnostics = true
++        try settings.save(account, account: "88")
++        let stored = try JSONDecoder().decode(AddonProfile.self, from: JSONEncoder().encode(account))
++        CheckCore.require(stored.content == account.content, "content override round trip")
++        CheckCore.require(settings.profile("77").content == policy, "account changes stay local")
++        try settings.save(original, account: nil)
++        CheckCore.require(settings.profile("88").content == account.content, "override survives default changes")
++    }
++}
+diff --git a/Swiftgram/SGAdditionalCore/Tests/Main.swift b/Swiftgram/SGAdditionalCore/Tests/Main.swift
+index d8f52190..590433f3 100644
+--- a/Swiftgram/SGAdditionalCore/Tests/Main.swift
++++ b/Swiftgram/SGAdditionalCore/Tests/Main.swift
+@@ -114,12 +114,13 @@ struct CheckCore {
+             [String: [String: Data]].self, from: premiumDefaults.data(forKey: "localPremiumState")!)
+         CheckCore.require(saved["77"]?["serverUser"] == Data([1, 2]), "badge changes preserve legacy server snapshot")
+         CheckCore.require(AdditionalLocalProfileState.shared.badge(account: "88") == nil, "badge account isolation")
++        try ContentChecks.run()
+         try PluginChecks.run(root: root)
+         try PythonPluginChecks.run(root: root)
+         try PluginActionChecks.run(root: root)
+         try DisappearingChecks.run(root: root)
+         print(
+-            "Native core checks passed: legacy settings, revisions, expiry, retention, privacy, filters, ad blocking, local badge storage, local Saved Messages tags, disappearing media, plugins"
++            "Native core checks passed: legacy settings, content restrictions, revisions, expiry, retention, privacy, filters, ad blocking, local badge storage, local Saved Messages tags, disappearing media, plugins"
+         )
+     }
+ }
+diff --git a/Swiftgram/SGSettingsUI/BUILD b/Swiftgram/SGSettingsUI/BUILD
+index 6e477092..4c40fda1 100644
+--- a/Swiftgram/SGSettingsUI/BUILD
++++ b/Swiftgram/SGSettingsUI/BUILD
+@@ -27,7 +27,6 @@ swift_library(
+         "//Swiftgram/SGSimpleSettings:SGSimpleSettings",
+         "//Swiftgram/SGStrings:SGStrings",
+ #        "//Swiftgram/SGAPI:SGAPI",
+-        "//Swiftgram/SGAPIToken:SGAPIToken",
+         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
+         "//submodules/Display:Display",
+         "//submodules/TelegramCore:TelegramCore",
+diff --git a/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift b/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift
+index ac6562bb..65ad2223 100644
+--- a/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift
++++ b/Swiftgram/SGSettingsUI/Sources/SGSettingsController.swift
+@@ -3,7 +3,6 @@ import SGAdditionalCore
+ import SGLogging
+ import SGSimpleSettings
+ import SGStrings
+-import SGAPIToken
+ 
+ import SGItemListUI
+ import SGFeatureSettingsUI
+@@ -28,10 +27,9 @@ import UndoUI
+ 
+ private enum SGControllerSection: Int32, SGItemListSection {
+     case search
+-    case additionalAccount, additionalGhost, additionalHistory, additionalFilters, additionalAppearance, additionalAds, additionalPremium, additionalAbout
++    case additionalAccount, additionalGhost, additionalHistory, additionalFilters, additionalAppearance, additionalContent, additionalAds, additionalPremium, additionalAbout
+     case trending
+     case features
+-    case content
+     case tabs
+     case folders
+     case chatList
+@@ -61,6 +59,11 @@ private enum SGBoolSetting: String {
+     case additionalSaveEditHistory
+     case additionalFiltersEnabled
+     case additionalChatSnow
++    case additionalContentUnlockIOS
++    case additionalContentUnlockAdditionalPlatforms
++    case additionalContentUnlockAllPlatforms
++    case additionalContentShowSensitive
++    case additionalContentDiagnostics
+     case additionalBlockAds
+     case additionalLocalPremium
+ 
+@@ -148,7 +151,6 @@ private enum SGSliderSetting: String {
+ private enum SGDisclosureLink: String {
+     case additionalAccount, additionalExceptions, additionalClear, additionalFilters, additionalDiagnostics, additionalPlugins
+ 
+-    case contentSettings
+     case languageSettings
+     case featureSettings
+ }
+@@ -166,7 +168,7 @@ private struct SGSettingsControllerState: Equatable {
+ 
+ private typealias SGControllerEntry = SGItemListUIEntry<SGControllerSection, SGBoolSetting, SGSliderSetting, SGOneFromManySetting, SGDisclosureLink, AnyHashable>
+ 
+-private func SGControllerEntries(presentationData: PresentationData, callListSettings: CallListSettings, experimentalUISettings: ExperimentalUISettings, appConfiguration: AppConfiguration, nameColors: PeerNameColors, state: SGSettingsControllerState) -> [SGControllerEntry] {
++private func SGControllerEntries(presentationData: PresentationData, callListSettings: CallListSettings, experimentalUISettings: ExperimentalUISettings, nameColors: PeerNameColors, state: SGSettingsControllerState) -> [SGControllerEntry] {
+     
+     let lang = presentationData.strings.baseLanguageCode
+     let strings = presentationData.strings
+@@ -203,6 +205,13 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
+     entries.append(.disclosure(id: id.count, section: .additionalFilters, link: .additionalFilters, text: text("EditFilters")))
+     entries.append(.header(id: id.count, section: .additionalAppearance, text: text("Appearance"), badge: nil))
+     entries.append(.toggle(id: id.count, section: .additionalAppearance, settingName: .additionalChatSnow, value: profile.chatSnow, text: text("chatSnow"), enabled: true))
++    entries.append(.header(id: id.count, section: .additionalContent, text: text("ContentRestrictions"), badge: nil))
++    entries.append(.toggle(id: id.count, section: .additionalContent, settingName: .additionalContentUnlockIOS, value: profile.content.unlockIOS, text: text("ContentUnlockIOS"), enabled: true))
++    entries.append(.toggle(id: id.count, section: .additionalContent, settingName: .additionalContentUnlockAdditionalPlatforms, value: profile.content.unlockAdditionalPlatforms, text: text("ContentUnlockAdditionalPlatforms"), enabled: true))
++    entries.append(.toggle(id: id.count, section: .additionalContent, settingName: .additionalContentUnlockAllPlatforms, value: profile.content.unlockAllPlatforms, text: text("ContentUnlockAllPlatforms"), enabled: true))
++    entries.append(.toggle(id: id.count, section: .additionalContent, settingName: .additionalContentShowSensitive, value: profile.content.showSensitive, text: text("ContentShowSensitive"), enabled: true))
++    entries.append(.toggle(id: id.count, section: .additionalContent, settingName: .additionalContentDiagnostics, value: profile.content.diagnostics, text: text("ContentDiagnostics"), enabled: true))
++    entries.append(.notice(id: id.count, section: .additionalContent, text: text("ContentNotice")))
+     entries.append(.header(id: id.count, section: .additionalAds, text: text("Ads"), badge: nil))
+     entries.append(.toggle(id: id.count, section: .additionalAds, settingName: .additionalBlockAds, value: profile.blockAds, text: text("blockAds"), enabled: true))
+     entries.append(.notice(id: id.count, section: .additionalAds, text: text("AdsNotice")))
+@@ -224,12 +233,6 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
+     
+     entries.append(.disclosure(id: id.count, section: .features, link: .featureSettings, text: i18n("Settings.Features", lang)))
+ 
+-    if appConfiguration.sgWebSettings.global.canEditSettings {
+-        entries.append(.disclosure(id: id.count, section: .content, link: .contentSettings, text: i18n("Settings.ContentSettings", lang)))
+-    } else {
+-        id.increment(1)
+-    }
+-    
+     entries.append(.header(id: id.count, section: .tabs, text: i18n("Settings.Tabs.Header", lang), badge: nil))
+     entries.append(.toggle(id: id.count, section: .tabs, settingName: .hideTabBar, value: SGSimpleSettings.shared.hideTabBar, text: i18n("Settings.Tabs.HideTabBar", lang), enabled: true))
+     entries.append(.toggle(id: id.count, section: .tabs, settingName: .showContactsTab, value: callListSettings.showContactsTab, text: i18n("Settings.Tabs.ShowContacts", lang), enabled: !SGSimpleSettings.shared.hideTabBar))
+@@ -439,6 +442,7 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
+             return
+         }
+         switch setting {
++        case .additionalContentUnlockIOS, .additionalContentUnlockAdditionalPlatforms, .additionalContentUnlockAllPlatforms, .additionalContentShowSensitive, .additionalContentDiagnostics: break
+         case .additionalSaveDisappearing, .additionalGhostEnabled, .additionalHideRead, .additionalHideStories, .additionalHideOnline, .additionalHideTyping, .additionalHideUpload, .additionalSaveDeleted, .additionalDimDeleted, .additionalSaveEditHistory, .additionalFiltersEnabled, .additionalChatSnow, .additionalBlockAds, .additionalLocalPremium: break
+         case .hidePhoneInSettings:
+             SGSimpleSettings.shared.hidePhoneInSettings = value
+@@ -796,13 +800,6 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
+             pushControllerImpl?(additionalDiagnosticsController(context: context))
+             case .languageSettings:
+                 pushControllerImpl?(context.sharedContext.makeLocalizationListController(context: context))
+-            case .contentSettings:
+-                let _ = (getSGSettingsURL(context: context) |> deliverOnMainQueue).start(next: { [weak context = context] url in
+-                    guard let strongContext = context else {
+-                        return
+-                    }
+-                    strongContext.sharedContext.applicationBindings.openUrl(url)
+-                })
+             case .featureSettings:
+                 pushControllerImpl?(sgFeatureSettingsController(context: context))
+         }
+@@ -815,23 +812,16 @@ public func sgSettingsController(context: AccountContext/*, focusOnItemTag: Int?
+     })
+     
+     let sharedData = context.sharedContext.accountManager.sharedData(keys: [ApplicationSpecificSharedDataKeys.callListSettings, ApplicationSpecificSharedDataKeys.experimentalUISettings])
+-    let preferences = context.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.App())
+-    let updatedContentSettingsConfiguration = contentSettingsConfiguration(network: context.account.network)
+-    |> map(Optional.init)
+-    let contentSettingsConfiguration = Promise<ContentSettingsConfiguration?>()
+-    contentSettingsConfiguration.set(.single(nil)
+-    |> then(updatedContentSettingsConfiguration))
+-    
+-    let signal = combineLatest(combineLatest(simplePromise.get(), additionalSettingsChanges()) |> map { _, _ in true }, /*sliderPromise.get(),*/ statePromise.get(), context.sharedContext.presentationData, sharedData, preferences, contentSettingsConfiguration.get(),
++    let signal = combineLatest(combineLatest(simplePromise.get(), additionalSettingsChanges()) |> map { _, _ in true }, /*sliderPromise.get(),*/ statePromise.get(), context.sharedContext.presentationData, sharedData,
+         context.engine.accountData.observeAvailableColorOptions(scope: .replies),
+         context.engine.accountData.observeAvailableColorOptions(scope: .profile)
+     )
+-    |> map { _, /*sliderValue,*/ state, presentationData, sharedData, appConfiguration, contentSettingsConfiguration, availableReplyColors, availableProfileColors ->  (ItemListControllerState, (ItemListNodeState, Any)) in
++    |> map { _, /*sliderValue,*/ state, presentationData, sharedData, availableReplyColors, availableProfileColors ->  (ItemListControllerState, (ItemListNodeState, Any)) in
+         
+         let callListSettings: CallListSettings = sharedData.entries[ApplicationSpecificSharedDataKeys.callListSettings]?.get(CallListSettings.self) ?? CallListSettings.defaultSettings
+         let experimentalUISettings: ExperimentalUISettings = sharedData.entries[ApplicationSpecificSharedDataKeys.experimentalUISettings]?.get(ExperimentalUISettings.self) ?? ExperimentalUISettings.defaultSettings
+         
+-        let entries = SGControllerEntries(presentationData: presentationData, callListSettings: callListSettings, experimentalUISettings: experimentalUISettings, appConfiguration: appConfiguration, nameColors: PeerNameColors.with(availableReplyColors: availableReplyColors, availableProfileColors: availableProfileColors), state: state)
++        let entries = SGControllerEntries(presentationData: presentationData, callListSettings: callListSettings, experimentalUISettings: experimentalUISettings, nameColors: PeerNameColors.with(availableReplyColors: availableReplyColors, availableProfileColors: availableProfileColors), state: state)
+         
+         let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("Swiftgram"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
+         
+@@ -909,6 +899,11 @@ private extension SGBoolSetting {
+         case .additionalSaveEditHistory: return \AddonProfile.saveEditHistory
+         case .additionalFiltersEnabled: return \AddonProfile.filtersEnabled
+         case .additionalChatSnow: return \AddonProfile.chatSnow
++        case .additionalContentUnlockIOS: return \AddonProfile.content.unlockIOS
++        case .additionalContentUnlockAdditionalPlatforms: return \AddonProfile.content.unlockAdditionalPlatforms
++        case .additionalContentUnlockAllPlatforms: return \AddonProfile.content.unlockAllPlatforms
++        case .additionalContentShowSensitive: return \AddonProfile.content.showSensitive
++        case .additionalContentDiagnostics: return \AddonProfile.content.diagnostics
+         case .additionalBlockAds: return \AddonProfile.blockAds
+         case .additionalLocalPremium: return \AddonProfile.localPremium
+         default: return nil
+diff --git a/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings b/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings
+index 2ee3574e..6dbbecb1 100644
+--- a/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings
++++ b/Swiftgram/SGStrings/Strings/en.lproj/SGLocalizable.strings
+@@ -375,3 +375,10 @@
+ "Additional.ArchiveCacheMiss" = "This attachment is no longer in Telegram’s cache.";
+ "Additional.Appearance" = "Appearance";
+ "Additional.chatSnow" = "Falling snow in chats";
++"Additional.ContentRestrictions" = "Content restrictions";
++"Additional.ContentUnlockIOS" = "Ignore iOS restrictions";
++"Additional.ContentUnlockAdditionalPlatforms" = "Ignore extra platform rules";
++"Additional.ContentUnlockAllPlatforms" = "Ignore all-platform rules";
++"Additional.ContentShowSensitive" = "Show sensitive media";
++"Additional.ContentDiagnostics" = "Show restriction details in menu";
++"Additional.ContentNotice" = "Applies to content Telegram delivers. Server access, age verification and copy protection still apply. Reopen the chat to refresh it.";
+diff --git a/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings b/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings
+index 1dbccc43..4167f97b 100644
+--- a/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings
++++ b/Swiftgram/SGStrings/Strings/ru.lproj/SGLocalizable.strings
+@@ -367,3 +367,10 @@
+ "Additional.ArchiveCacheMiss" = "Этого вложения больше нет в кэше Telegram.";
+ "Additional.Appearance" = "Оформление";
+ "Additional.chatSnow" = "Падающий снег в чатах";
++"Additional.ContentRestrictions" = "Ограничения контента";
++"Additional.ContentUnlockIOS" = "Игнорировать ограничения iOS";
++"Additional.ContentUnlockAdditionalPlatforms" = "Игнорировать доп. платформы";
++"Additional.ContentUnlockAllPlatforms" = "Игнорировать общие ограничения";
++"Additional.ContentShowSensitive" = "Показывать чувствительные медиа";
++"Additional.ContentDiagnostics" = "Детали ограничений в меню";
++"Additional.ContentNotice" = "Только для контента, полученного от Telegram. Серверные ограничения, проверка возраста и защита от копирования сохраняются. Чтобы обновить чат, откройте его заново.";
+diff --git a/Swiftgram/SGWebSettingsScheme/Sources/File.swift b/Swiftgram/SGWebSettingsScheme/Sources/File.swift
+index b43cdd6d..f5523e7f 100644
+--- a/Swiftgram/SGWebSettingsScheme/Sources/File.swift
++++ b/Swiftgram/SGWebSettingsScheme/Sources/File.swift
+@@ -7,10 +7,10 @@ public struct SGWebSettings: Codable, Equatable {
+     public static var defaultValue: SGWebSettings {
+         return SGWebSettings(
+             global: SGGlobalSettings(
+-                ytPip: true, qrLogin: true, storiesAvailable: false, canViewMessages: true, canEditSettings: false,
+-                canShowTelescope: false, announcementsData: nil, regdateFormat: "month", forceReasons: [],
+-                unforceReasons: [], duckyAppIconAvailable: true, canGrant: false, nyAvailable: false),
+-            user: SGUserSettings(contentReasons: [], canSendTelescope: false))
++                ytPip: true, qrLogin: true, storiesAvailable: false,
++                canShowTelescope: false, announcementsData: nil, regdateFormat: "month", duckyAppIconAvailable: true,
++                canGrant: false, nyAvailable: false),
++            user: SGUserSettings(canSendTelescope: false))
+     }
+ }
+ 
+@@ -18,32 +18,14 @@ public struct SGGlobalSettings: Codable, Equatable {
+     public let ytPip: Bool
+     public let qrLogin: Bool
+     public let storiesAvailable: Bool
+-    public let canViewMessages: Bool
+-    public let canEditSettings: Bool
+     public let canShowTelescope: Bool
+     public let announcementsData: String?
+     public let regdateFormat: String
+-    public let forceReasons: [Int64]
+-    public let unforceReasons: [Int64]
+     public let duckyAppIconAvailable: Bool
+     public let canGrant: Bool
+     public let nyAvailable: Bool
+ }
+ 
+ public struct SGUserSettings: Codable, Equatable {
+-    public let contentReasons: [String]
+     public let canSendTelescope: Bool
+ }
+-
+-extension SGUserSettings {
+-    public func expandedContentReasons() -> [String] {
+-        return contentReasons.compactMap { base64String in
+-            guard let data = Data(base64Encoded: base64String),
+-                let decodedString = String(data: data, encoding: .utf8)
+-            else {
+-                return nil
+-            }
+-            return decodedString
+-        }
+-    }
+-}
+diff --git a/submodules/ListMessageItem/Sources/ListMessageFileItemNode.swift b/submodules/ListMessageItem/Sources/ListMessageFileItemNode.swift
+index 7788718d..49884e4b 100644
+--- a/submodules/ListMessageItem/Sources/ListMessageFileItemNode.swift
++++ b/submodules/ListMessageItem/Sources/ListMessageFileItemNode.swift
+@@ -875,7 +875,7 @@ public final class ListMessageFileItemNode: ListMessageNode {
+                 }
+     
+                 for attribute in message.attributes {
+-                    if let attribute = attribute as? RestrictedContentMessageAttribute, attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }, chatId: message.author?.id.id._internalGetInt64Value()) != nil {
++                    if let attribute = attribute as? RestrictedContentMessageAttribute, attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }) != nil {
+                         isRestricted = true
+                         break
+                     }
+diff --git a/submodules/PlatformRestrictionMatching/Sources/PlatformRestrictionMatching.swift b/submodules/PlatformRestrictionMatching/Sources/PlatformRestrictionMatching.swift
+index 636c6508..591cf153 100644
+--- a/submodules/PlatformRestrictionMatching/Sources/PlatformRestrictionMatching.swift
++++ b/submodules/PlatformRestrictionMatching/Sources/PlatformRestrictionMatching.swift
+@@ -7,52 +7,20 @@ public extension EngineRawMessage {
+     }
+     
+     func restrictionReason(platform: String, contentSettings: ContentSettings) -> String? {
+-        // MARK: Swiftgram
+-        if let author = self.author {
+-            let chatId = author.id.id._internalGetInt64Value()
+-            if contentSettings.appConfiguration.sgWebSettings.global.forceReasons.contains(chatId) {
+-                return "Unavailable in Swiftgram due to App Store Guidelines"
+-            } else if contentSettings.appConfiguration.sgWebSettings.global.unforceReasons.contains(chatId) {
+-                return nil
+-            }
+-        }
+-        if let attribute = self.restrictedContentAttribute {
+-            if let value = attribute.platformText(platform: platform, contentSettings: contentSettings) {
+-                return value
+-            }
+-        }
+-        return nil
++        return self.restrictedContentAttribute?.platformText(platform: platform, contentSettings: contentSettings)
+     }
+ }
+ 
+ public extension RestrictedContentMessageAttribute {
+-    func platformText(platform: String, contentSettings: ContentSettings, chatId: Int64? = nil) -> String? {
+-        // MARK: Swiftgram
+-        if let chatId = chatId {
+-            if contentSettings.appConfiguration.sgWebSettings.global.forceReasons.contains(chatId) {
+-                return "Unavailable in Swiftgram due to App Store Guidelines"
+-            } else if contentSettings.appConfiguration.sgWebSettings.global.unforceReasons.contains(chatId) {
+-                return nil
+-            }
+-        }
+-        for rule in self.rules {
+-            if rule.reason == "sensitive" {
+-                continue
+-            }
+-            if rule.appliesTo(platform: platform, contentSettings: contentSettings) {
+-                if !contentSettings.ignoreContentRestrictionReasons.contains(rule.reason) {
+-                    return rule.text + "\n" + "\(rule.reason)-\(rule.platform)"
+-                }
+-            }
+-        }
+-        return nil
++    func platformText(platform: String, contentSettings: ContentSettings) -> String? {
++        return contentSettings.restrictionText(for: self.rules, platform: platform)
+     }
+ }
+ 
+ // MARK: Swiftgram
+ public extension EngineRawMessage {
+     func canRevealContent(contentSettings: ContentSettings) -> Bool {
+-        if contentSettings.appConfiguration.sgWebSettings.global.canViewMessages && self.flags.contains(.CopyProtected) {
++        if self.flags.contains(.CopyProtected) {
+             let messageContentWasUnblocked = self.restrictedContentAttribute != nil && self.isRestricted(platform: "ios", contentSettings: ContentSettings.default) && !self.isRestricted(platform: "ios", contentSettings: contentSettings)
+             var authorWasUnblocked: Bool = false
+             if let author = self.author {
+diff --git a/submodules/ShareController/Sources/ShareController.swift b/submodules/ShareController/Sources/ShareController.swift
+index 9ba22198..d43ee7aa 100644
+--- a/submodules/ShareController/Sources/ShareController.swift
++++ b/submodules/ShareController/Sources/ShareController.swift
+@@ -1033,7 +1033,7 @@ public final class ShareController: ViewController {
+                             var restrictedText: String?
+                             for attribute in message.attributes {
+                                 if let attribute = attribute as? RestrictedContentMessageAttribute {
+-                                    restrictedText = attribute.platformText(platform: "ios", contentSettings: strongSelf.currentContext.contentSettings, chatId: message.author?.id.id._internalGetInt64Value()) ?? ""
++                                    restrictedText = attribute.platformText(platform: "ios", contentSettings: strongSelf.currentContext.contentSettings)
+                                 }
+                             }
+                             
+diff --git a/submodules/TelegramCore/Sources/Settings/ContentSettings.swift b/submodules/TelegramCore/Sources/Settings/ContentSettings.swift
+index 31be6319..e00932ba 100644
+--- a/submodules/TelegramCore/Sources/Settings/ContentSettings.swift
++++ b/submodules/TelegramCore/Sources/Settings/ContentSettings.swift
+@@ -1,5 +1,6 @@
+ import Foundation
+ import Postbox
++import SGAdditionalCore
+ internal import TelegramApi
+ import SwiftSignalKit
+ 
+@@ -9,6 +10,7 @@ public struct ContentSettings: Equatable {
+     public var ignoreContentRestrictionReasons: Set<String>
+     public var addContentRestrictionReasons: [String]
+     public var appConfiguration: AppConfiguration
++    var localPolicy: ContentPolicy?
+     
+     public init(ignoreContentRestrictionReasons: Set<String>, addContentRestrictionReasons: [String], appConfiguration: AppConfiguration) {
+         self.ignoreContentRestrictionReasons = ignoreContentRestrictionReasons
+@@ -18,7 +20,7 @@ public struct ContentSettings: Equatable {
+ }
+ 
+ extension ContentSettings {
+-    init(appConfiguration: AppConfiguration) {
++    init(appConfiguration: AppConfiguration, account: PeerId? = nil) {
+         var reasons: [String] = []
+         var addContentRestrictionReasons: [String] = []
+         if let data = appConfiguration.data {
+@@ -29,9 +31,34 @@ extension ContentSettings {
+                 addContentRestrictionReasons = addContentRestrictionReasonsData
+             }
+         }
+-        // MARK: Swiftgram
+-        reasons += appConfiguration.sgWebSettings.user.expandedContentReasons()
++        let policy = AddonSettings.shared.profile(account.map(additionalAccountKey)).content
+         self.init(ignoreContentRestrictionReasons: Set(reasons), addContentRestrictionReasons: addContentRestrictionReasons, appConfiguration: appConfiguration)
++        self.localPolicy = policy
++    }
++
++    var showSensitivePreviews: Bool {
++        guard localPolicy?.showSensitive == true, let data = appConfiguration.data else { return false }
++        return data["need_age_video_verification"] as? Bool != true
++    }
++
++    public func restrictionDiagnostics(for message: Message) -> String? {
++        guard localPolicy?.diagnostics == true else { return nil }
++        let peerRules = message.peers[message.id.peerId]?.contentRestrictionRules ?? []
++        let messageRules = message.restrictedContentAttribute?.rules ?? []
++        let rules = peerRules + messageRules
++        guard !rules.isEmpty else { return nil }
++        return rules.map { "\($0.reason)-\($0.platform)\n\($0.text)" }.joined(separator: "\n\n")
++    }
++
++    public func restrictionText(for rules: [RestrictionRule], platform: String) -> String? {
++        for rule in rules where rule.reason != "sensitive" && !ignoreContentRestrictionReasons.contains(rule.reason) {
++            let blocked = localPolicy?.blocks(rule.platform, on: platform, additional: addContentRestrictionReasons)
++                ?? rule.appliesTo(platform: platform, contentSettings: self)
++            if blocked {
++                return rule.text + "\n" + "\(rule.reason)-\(rule.platform)"
++            }
++        }
++        return nil
+     }
+ }
+ 
+diff --git a/submodules/TelegramCore/Sources/TelegramEngine/Data/ConfigurationData.swift b/submodules/TelegramCore/Sources/TelegramEngine/Data/ConfigurationData.swift
+index c99b56b4..819d6540 100644
+--- a/submodules/TelegramCore/Sources/TelegramEngine/Data/ConfigurationData.swift
++++ b/submodules/TelegramCore/Sources/TelegramEngine/Data/ConfigurationData.swift
+@@ -384,27 +384,26 @@ public extension TelegramEngine.EngineData.Item {
+             }
+         }
+         
+-        public struct ContentSettings: TelegramEngineDataItem, PostboxViewDataItem {
++        public struct ContentSettings: TelegramEngineDataItem, AnyPostboxViewDataItem {
+             public typealias Result = EngineContentSettings
+-            
+-            public init() {
+-            }
+-            
+-            var key: PostboxViewKey {
+-                return .preferences(keys: Set([PreferencesKeys.appConfiguration]))
++
++            public init() {}
++
++            private let key = PostboxViewKey.preferences(keys: Set([PreferencesKeys.appConfiguration]))
++
++            func keys(data: TelegramEngine.EngineData) -> [PostboxViewKey] {
++                return [self.key]
+             }
+-            
+-            func extract(view: PostboxView) -> Result {
+-                guard let view = view as? PreferencesView else {
++
++            func _extract(data: TelegramEngine.EngineData, views: [PostboxViewKey: PostboxView]) -> Any {
++                guard let view = views[self.key] as? PreferencesView else {
+                     preconditionFailure()
+                 }
+-                guard let appConfiguration = view.values[PreferencesKeys.appConfiguration]?.get(AppConfiguration.self) else {
+-                    return EngineContentSettings(appConfiguration: AppConfiguration.defaultValue)
+-                }
+-                return EngineContentSettings(appConfiguration: appConfiguration)
++                let configuration = view.values[PreferencesKeys.appConfiguration]?.get(AppConfiguration.self)
++                return EngineContentSettings(appConfiguration: configuration ?? .defaultValue, account: data.accountPeerId)
+             }
+         }
+-        
++
+         public struct LocalizationList: TelegramEngineDataItem, PostboxViewDataItem {
+             public typealias Result = LocalizationListState
+             
+diff --git a/submodules/TelegramCore/Sources/Utils/MessageUtils.swift b/submodules/TelegramCore/Sources/Utils/MessageUtils.swift
+index 5e2bce1e..a37616bc 100644
+--- a/submodules/TelegramCore/Sources/Utils/MessageUtils.swift
++++ b/submodules/TelegramCore/Sources/Utils/MessageUtils.swift
+@@ -548,6 +548,7 @@ public extension Message {
+     }
+     
+     func isSensitiveContent(platform: String, contentSettings: ContentSettings) -> Bool {
++        if contentSettings.showSensitivePreviews { return false }
+         if let rules = self.restrictedContentAttribute?.rules, rules.containsSensitiveRule(platform: platform, contentSettings: contentSettings) {
+             return true
+         }
+diff --git a/submodules/TelegramCore/Sources/Utils/PeerUtils.swift b/submodules/TelegramCore/Sources/Utils/PeerUtils.swift
+index 353d7a37..f35c9eaa 100644
+--- a/submodules/TelegramCore/Sources/Utils/PeerUtils.swift
++++ b/submodules/TelegramCore/Sources/Utils/PeerUtils.swift
+@@ -38,41 +38,21 @@ public extension Peer {
+         }
+     }
+     
+-    func restrictionText(platform: String, contentSettings: ContentSettings) -> String? {
+-        var restrictionInfo: PeerAccessRestrictionInfo?
++    internal var contentRestrictionRules: [RestrictionRule] {
+         switch self {
+         case let user as TelegramUser:
+-            restrictionInfo = user.restrictionInfo
++            return user.restrictionInfo?.rules ?? []
+         case let channel as TelegramChannel:
+-            restrictionInfo = channel.restrictionInfo
++            return channel.restrictionInfo?.rules ?? []
+         default:
+-            break
+-        }
+-        
+-        // MARK: Swiftgram
+-        let chatId = self.id.id._internalGetInt64Value()
+-        if contentSettings.appConfiguration.sgWebSettings.global.forceReasons.contains(chatId) {
+-            return "Unavailable in Swiftgram due to App Store Guidelines"
+-        } else if contentSettings.appConfiguration.sgWebSettings.global.unforceReasons.contains(chatId) {
+-            return nil
+-        }
+-        if let restrictionInfo = restrictionInfo {
+-            for rule in restrictionInfo.rules {
+-                if rule.reason == "sensitive" {
+-                    continue
+-                }
+-                if rule.appliesTo(platform: platform, contentSettings: contentSettings) {
+-                    if !contentSettings.ignoreContentRestrictionReasons.contains(rule.reason) {
+-                        return rule.text + "\n" + "\(rule.reason)-\(rule.platform)"
+-                    }
+-                }
+-            }
+-            return nil
+-        } else {
+-            return nil
++            return []
+         }
+     }
+-        
++
++    func restrictionText(platform: String, contentSettings: ContentSettings) -> String? {
++        return contentSettings.restrictionText(for: self.contentRestrictionRules, platform: platform)
++    }
++
+     var addressName: String? {
+         switch self {
+         case let user as TelegramUser:
+@@ -289,20 +269,7 @@ public extension Peer {
+     }
+     
+     func hasSensitiveContent(platform: String, contentSettings: ContentSettings) -> Bool {
+-        var restrictionInfo: PeerAccessRestrictionInfo?
+-        switch self {
+-        case let user as TelegramUser:
+-            restrictionInfo = user.restrictionInfo
+-        case let channel as TelegramChannel:
+-            restrictionInfo = channel.restrictionInfo
+-        default:
+-            break
+-        }
+-        
+-        if let restrictionInfo {
+-            return restrictionInfo.rules.containsSensitiveRule(platform: platform, contentSettings: contentSettings)
+-        }
+-        return false
++        return self.contentRestrictionRules.containsSensitiveRule(platform: platform, contentSettings: contentSettings)
+     }
+     
+     var isForum: Bool {
+diff --git a/submodules/TelegramCore/Tests/AdditionalContentTests.swift b/submodules/TelegramCore/Tests/AdditionalContentTests.swift
+new file mode 100644
+index 00000000..464f3af8
+--- /dev/null
++++ b/submodules/TelegramCore/Tests/AdditionalContentTests.swift
+@@ -0,0 +1,67 @@
++import Foundation
++import Postbox
++import SGAdditionalCore
++import XCTest
++
++@testable import TelegramCore
++
++final class AdditionalContentTests: XCTestCase {
++    func testLegacyWebSettingsCannotControlVisibility() throws {
++        let legacy = """
++            {"sg":{"global":{"ytPip":true,"qrLogin":true,"storiesAvailable":false,"canShowTelescope":false,
++            "regdateFormat":"month","duckyAppIconAvailable":true,"canGrant":false,"nyAvailable":false,
++            "forceReasons":[1],"unforceReasons":[2],"canViewMessages":false,"canEditSettings":false},
++            "user":{"canSendTelescope":false,"contentReasons":["dG9z"]}}}
++            """
++        let config = try JSONDecoder().decode(AppConfiguration.self, from: Data(legacy.utf8))
++        let encoded = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
++        for key in ["forceReasons", "unforceReasons", "canViewMessages", "canEditSettings", "contentReasons"] {
++            XCTAssertFalse(encoded.contains(key))
++        }
++        var settings = ContentSettings(appConfiguration: config)
++        settings.localPolicy = ContentPolicy()
++        let channel = StateSyncFixture.makeChannel(id: SparseFixtures.channelId, accessHash: 1, title: "Test")
++        XCTAssertNil(channel.restrictionText(platform: "ios", contentSettings: settings))
++        settings.localPolicy?.unlockIOS = false
++        let tos = RestrictionRule(platform: "ios", reason: "tos", text: "Restricted")
++        let restricted = StateSyncFixture.makeChannel(
++            id: StateSyncFixture.channelPeerId(2), accessHash: 1, title: "Test",
++            restrictionInfo: PeerAccessRestrictionInfo(rules: [tos]))
++        XCTAssertEqual(restricted.restrictionText(platform: "ios", contentSettings: settings), "Restricted\ntos-ios")
++    }
++
++    func testMixedRulesAndLocalDiagnostics() {
++        var settings = ContentSettings(appConfiguration: .defaultValue)
++        settings.localPolicy = ContentPolicy()
++        let rules = [
++            RestrictionRule(platform: "ios", reason: "porn", text: "First"),
++            RestrictionRule(platform: "all", reason: "other", text: "Second"),
++        ]
++        let message = SparseFixtures.message(SparseFixtures.channelId, 17, timestamp: 100)
++            .withUpdatedAttributes([RestrictedContentMessageAttribute(rules: rules)])
++        XCTAssertNil(settings.restrictionText(for: rules, platform: "ios"))
++        XCTAssertNil(settings.restrictionDiagnostics(for: message))
++        settings.localPolicy?.diagnostics = true
++        XCTAssertEqual(settings.restrictionDiagnostics(for: message), "porn-ios\nFirst\n\nother-all\nSecond")
++        settings.localPolicy?.unlockAllPlatforms = false
++        XCTAssertEqual(settings.restrictionText(for: rules, platform: "ios"), "Second\nother-all")
++        settings.ignoreContentRestrictionReasons = ["other"]
++        XCTAssertNil(settings.restrictionText(for: rules, platform: "ios"))
++    }
++
++    func testSensitivePreviewDoesNotChangeVerificationOrAccountFlags() {
++        let rule = RestrictionRule(platform: "ios", reason: "sensitive", text: "Sensitive")
++        let message = SparseFixtures.message(SparseFixtures.channelId, 17, timestamp: 100)
++            .withUpdatedAttributes([RestrictedContentMessageAttribute(rules: [rule])])
++        for required in [true, false] {
++            let config = AppConfiguration(data: JSON(dictionary: ["need_age_video_verification": required]), hash: 1)
++            var settings = ContentSettings(appConfiguration: config)
++            settings.localPolicy = ContentPolicy()
++            XCTAssertNil(settings.restrictionText(for: [rule], platform: "ios"))
++            XCTAssertEqual(message.isSensitiveContent(platform: "ios", contentSettings: settings), required)
++            XCTAssertFalse(settings.ignoreContentRestrictionReasons.contains("sensitive"))
++            settings.localPolicy?.showSensitive = false
++            XCTAssertTrue(message.isSensitiveContent(platform: "ios", contentSettings: settings))
++        }
++    }
++}
+diff --git a/submodules/TelegramStringFormatting/Sources/MessageContentKind.swift b/submodules/TelegramStringFormatting/Sources/MessageContentKind.swift
+index 4ab4a8dc..af4312bb 100644
+--- a/submodules/TelegramStringFormatting/Sources/MessageContentKind.swift
++++ b/submodules/TelegramStringFormatting/Sources/MessageContentKind.swift
+@@ -292,7 +292,7 @@ public func messageTextWithAttributes(message: EngineMessage) -> NSAttributedStr
+ public func messageContentKind(contentSettings: ContentSettings, message: EngineMessage, strings: PresentationStrings, nameDisplayOrder: PresentationPersonNameOrder, dateTimeFormat: PresentationDateTimeFormat, accountPeerId: EnginePeer.Id) -> MessageContentKind {
+     for attribute in message.attributes {
+         if let attribute = attribute as? RestrictedContentMessageAttribute {
+-            if let text = attribute.platformText(platform: "ios", contentSettings: contentSettings, chatId: message.author?.id.id._internalGetInt64Value()) {
++            if let text = attribute.platformText(platform: "ios", contentSettings: contentSettings) {
+                 return .restricted(text)
+             }
+             break
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+index b05cb21f..814d79e0 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+@@ -150,7 +150,7 @@ private func contentNodeMessagesAndClassesForItem(_ item: ChatMessageItem) -> ([
+     
+     outer: for (message, itemAttributes) in item.content {
+         for attribute in message.attributes {
+-            if let attribute = attribute as? RestrictedContentMessageAttribute, attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }, chatId: message.author?.id.id._internalGetInt64Value()) != nil { // MARK: Swiftgram
++            if let attribute = attribute as? RestrictedContentMessageAttribute, attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }) != nil { // MARK: Swiftgram
+                 result.append((message, ChatMessageRestrictedBubbleContentNode.self, itemAttributes, BubbleItemAttributes(isAttachment: false, neighborType: .text, neighborSpacing: .default)))
+                 needReactions = false
+                 break outer
+@@ -2229,7 +2229,7 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+             needsShareButton = true
+         }
+         for attribute in item.content.firstMessage.attributes {
+-            if let attribute = attribute as? RestrictedContentMessageAttribute, attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }, chatId: item.content.firstMessage.author?.id.id._internalGetInt64Value()) != nil { // MARK: Swiftgram
++            if let attribute = attribute as? RestrictedContentMessageAttribute, attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }) != nil { // MARK: Swiftgram
+                 needsShareButton = false
+                 needsSummarizeButton = false
+             }
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageRestrictedBubbleContentNode/Sources/ChatMessageRestrictedBubbleContentNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageRestrictedBubbleContentNode/Sources/ChatMessageRestrictedBubbleContentNode.swift
+index 7e515b7c..c95642ec 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageRestrictedBubbleContentNode/Sources/ChatMessageRestrictedBubbleContentNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageRestrictedBubbleContentNode/Sources/ChatMessageRestrictedBubbleContentNode.swift
+@@ -66,7 +66,7 @@ public class ChatMessageRestrictedBubbleContentNode: ChatMessageBubbleContentNod
+                     } else if let attribute = attribute as? ViewCountMessageAttribute {
+                         viewCount = attribute.count
+                     } else if let attribute = attribute as? RestrictedContentMessageAttribute {
+-                        rawText = attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }, chatId: message.author?.id.id._internalGetInt64Value()) ?? ""
++                        rawText = attribute.platformText(platform: "ios", contentSettings: item.context.currentContentSettings.with { $0 }) ?? ""
+                     } else if let attribute = attribute as? ReplyThreadMessageAttribute, case .peer = item.chatLocation {
+                         if let channel = item.message.peers[item.message.id.peerId] as? TelegramChannel, case .group = channel.info {
+                             dateReplies = Int(attribute.count)
+diff --git a/submodules/TelegramUI/Components/Chat/ChatRecentActionsController/Sources/ChatRecentActionsControllerNode.swift b/submodules/TelegramUI/Components/Chat/ChatRecentActionsController/Sources/ChatRecentActionsControllerNode.swift
+index 471616a4..420755cb 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatRecentActionsController/Sources/ChatRecentActionsControllerNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatRecentActionsController/Sources/ChatRecentActionsControllerNode.swift
+@@ -1320,7 +1320,7 @@ final class ChatRecentActionsControllerNode: ViewControllerTracingNode {
+                                 messageEntities = attribute.entities
+                             }
+                             if let attribute = attribute as? RestrictedContentMessageAttribute {
+-                                restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }, chatId: message.author?.id.id._internalGetInt64Value()) ?? ""
++                                restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 })
+                             }
+                         }
+                         
+diff --git a/submodules/TelegramUI/Sources/AccountContext.swift b/submodules/TelegramUI/Sources/AccountContext.swift
+index 2c11b40c..a2390789 100644
+--- a/submodules/TelegramUI/Sources/AccountContext.swift
++++ b/submodules/TelegramUI/Sources/AccountContext.swift
+@@ -407,7 +407,8 @@ public final class AccountContextImpl: AccountContext {
+             let _ = currentLimitsConfiguration.swap(value)
+         })
+         
+-        let updatedContentSettings = getContentSettings(postbox: account.postbox)
++        let updatedContentSettings = self.engine.data.subscribe(TelegramEngine.EngineData.Item.Configuration.ContentSettings())
++        |> distinctUntilChanged
+         self.currentContentSettings = Atomic(value: contentSettings)
+         self._contentSettings.set(.single(contentSettings) |> then(updatedContentSettings))
+         
+diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+index 3146f672..c71948bc 100644
+--- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
++++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+@@ -673,7 +673,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+                             messageEntities = attribute.entities
+                         }
+                         if let attribute = attribute as? RestrictedContentMessageAttribute {
+-                            restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }, chatId: message.author?.id.id._internalGetInt64Value()) ?? ""
++                            restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 })
+                         }
+                     }
+                     
+@@ -1397,7 +1397,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+                                             messageEntities = attribute.entities
+                                         }
+                                         if let attribute = attribute as? RestrictedContentMessageAttribute {
+-                                            restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }, chatId: message.author?.id.id._internalGetInt64Value()) ?? ""
++                                            restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 })
+                                         }
+                                         if let attribute = attribute as? AudioTranscriptionMessageAttribute {
+                                             messageText = attribute.text
+@@ -1603,6 +1603,15 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+         }
+         if let chat = additionalChatKey(message.id.peerId), !context.account.supplementary {
+             let lang = chatPresentationInterfaceState.strings.baseLanguageCode
++            if let details = context.currentContentSettings.with({ $0.restrictionDiagnostics(for: message) }) {
++                let title = i18n("Additional.ContentRestrictions", lang)
++                sgActions.append(.action(ContextMenuActionItem(text: title, icon: { _ in nil }, action: { _, dismiss in
++                    dismiss(.default)
++                    controllerInteraction.presentController(textAlertController(context: context, title: title,
++                        text: details, actions: [TextAlertAction(type: .defaultAction,
++                            title: chatPresentationInterfaceState.strings.Common_OK, action: {})]), nil)
++                })))
++            }
+             sgActions.append(.action(ContextMenuActionItem(text: i18n("Additional.ArchiveView", lang), icon: { theme in
+                 return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Message"), color: theme.contextMenu.primaryColor)
+             }, action: { _, dismiss in
+@@ -2587,7 +2596,7 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+                                 messageEntities = attribute.entities
+                             }
+                             if let attribute = attribute as? RestrictedContentMessageAttribute {
+-                                restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 }, chatId: message.author?.id.id._internalGetInt64Value()) ?? ""
++                                restrictedText = attribute.platformText(platform: "ios", contentSettings: context.currentContentSettings.with { $0 })
+                             }
+                         }
+                         

@@ -1,0 +1,351 @@
+diff --git a/Swiftgram/SGSettingsUI/Sources/AdditionalArchive.swift b/Swiftgram/SGSettingsUI/Sources/AdditionalArchive.swift
+index 2f27526c..34b4ccff 100644
+--- a/Swiftgram/SGSettingsUI/Sources/AdditionalArchive.swift
++++ b/Swiftgram/SGSettingsUI/Sources/AdditionalArchive.swift
+@@ -354,6 +354,7 @@ private func additionalArchivedMessageController(
+ ) -> ViewController {
+     let model = AdditionalForm(context: context)
+     let attachments = (try? additionalArchivedAttachments(message)) ?? []
++    let forward = additionalArchivedForward(message)
+     var revisions: [MessageRevision] = []
+     var versions: [ArchivedMessage] = []
+     var revealSpoilers = false
+@@ -376,6 +377,14 @@ private func additionalArchivedMessageController(
+             .init(
+                 stableId: 6, section: 1, kind: .toggle, title: i18n("Additional.ArchiveShowSpoilers", lang),
+                 value: revealSpoilers ? "1" : "0"))
++        if forward != nil {
++            result.append(
++                .init(
++                    stableId: 9, section: 1, kind: .action,
++                    title: context.sharedContext.currentPresentationData.with {
++                        $0.strings.Conversation_ContextMenuForward
++                    }))
++        }
+         if let details = try? additionalArchivedContext(message) {
+             if let reply = details.reply {
+                 result.append(
+@@ -427,6 +436,16 @@ private func additionalArchivedMessageController(
+         guard let model else { return }
+         if id == 2 {
+             UIPasteboard.general.string = message.text
++        } else if id == 9, let forward {
++            let params: ShareControllerParams
++            if let media = additionalArchivedForwardMedia(forward, mediaBox: context.account.postbox.mediaBox) {
++                params = ShareControllerParams(
++                    subject: .media(media, nil), presetText: forward.text, externalShare: false)
++            } else {
++                params = ShareControllerParams(subject: .text(forward.text), externalShare: false)
++            }
++            model.controller?.present(
++                context.sharedContext.makeShareController(context: context, params: params), in: .window(.root))
+         } else if id >= 20000, versions.indices.contains(id - 20000) {
+             model.push(
+                 additionalArchivedMessageController(context: context, message: versions[id - 20000], historical: true))
+diff --git a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
+index 854808c0..01762aa7 100644
+--- a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
++++ b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
+@@ -120,6 +120,13 @@ func additionalArchiveProfile(account: PeerId, chat: PeerId, transaction: Transa
+     return profile
+ }
+ 
++func additionalIsDeleted(account: PeerId, id: MessageId) -> Bool {
++    guard let key = additionalMessageKey(account: account, id: id),
++        let archived = additionalArchivedID(account: account, id: id)
++    else { return false }
++    return MessageArchive.shared.isDeleted(key) || DeletedMessageArchive.shared.isDeleted(archived)
++}
++
+ func additionalSavedMessageConfirmationVersions(
+     account: PeerId, messages: [Message], excluding checked: Set<MessageId>
+ ) -> [MessageId: UInt32] {
+@@ -128,9 +135,7 @@ func additionalSavedMessageConfirmationVersions(
+         let id = message.id
+         guard id.peerId == account, !checked.contains(id),
+             additionalCanArchive(attributes: message.attributes, media: message.media),
+-            let key = additionalMessageKey(account: account, id: id),
+-            let archived = additionalArchivedID(account: account, id: id),
+-            !MessageArchive.shared.isDeleted(key), !DeletedMessageArchive.shared.isDeleted(archived)
++            id.namespace == Namespaces.Message.Cloud, !additionalIsDeleted(account: account, id: id)
+         else { continue }
+         versions[id] = message.stableVersion
+         if versions.count == historyFillConfirmationLimit { break }
+@@ -391,3 +396,31 @@ public func additionalArchivedContext(_ message: ArchivedMessage) throws -> Arch
+     }
+     return ArchivedMessageContext(reply: reply, forwardedFrom: forwarded, isForwarded: payload.forward != nil)
+ }
++
++// Archive revisions may no longer have a Postbox row, or the row may contain a different edit.
++public func additionalArchivedForward(_ message: ArchivedMessage) -> EngineRawMessage? {
++    guard let peerId = additionalArchivePeer(message.id.chat),
++        let payload = try? JSONDecoder().decode(AdditionalArchivedPayload.self, from: message.payload),
++        payload.version == 1
++    else { return nil }
++    let peers = payload.peers.compactMap { PostboxDecoder(buffer: MemoryBuffer(data: $0)).decodeRootObject() as? Peer }
++    let attributes = payload.attributes.compactMap {
++        PostboxDecoder(buffer: MemoryBuffer(data: $0)).decodeRootObject() as? MessageAttribute
++    }
++    let media = payload.media.compactMap { PostboxDecoder(buffer: MemoryBuffer(data: $0)).decodeRootObject() as? Media }
++    guard media.count == payload.media.count, attributes.count == payload.attributes.count,
++        let peer = peers.first(where: { $0.id == peerId })
++    else { return nil }
++    let stored = StoreMessage(
++        id: MessageId(peerId: peerId, namespace: message.id.namespace, id: message.id.message),
++        customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil, timestamp: message.timestamp,
++        flags: StoreMessageFlags(rawValue: payload.flags), tags: [], globalTags: [], localTags: [],
++        forwardInfo: nil, authorId: nil, text: message.text, attributes: attributes, media: media)
++    guard let rendered = locallyRenderedMessage(message: stored, peers: [peerId: peer]) else { return nil }
++    return additionalForwardCopy(rendered, deleted: true)
++}
++
++public func additionalArchivedForwardMedia(_ message: EngineRawMessage, mediaBox: MediaBox) -> AnyMediaReference? {
++    guard let media = message.media.first, !(media is TelegramMediaWebpage) else { return nil }
++    return additionalCachedForwardMedia(media, mediaBox: mediaBox) ?? .standalone(media: media)
++}
+diff --git a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessages.swift b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessages.swift
+index df1ff089..4363b4b9 100644
+--- a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessages.swift
++++ b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessages.swift
+@@ -233,3 +233,42 @@ func additionalRetainDeleted(account: PeerId, id: MessageId, transaction: Transa
+     MessageArchive.shared.observe(key)
+     return MessageArchive.shared.retain(key)
+ }
++
++// Deleted posts have no server-side forward target. A spam restriction can also prevent
++// forwarding by ID. Only copy content that can be sent independently of the original.
++func additionalForwardCopy(_ message: Message, deleted: Bool) -> Message? {
++    guard message.id.namespace == Namespaces.Message.Cloud, !message.isCopyProtected(),
++        !message.containsSecretMedia, additionalCanArchive(attributes: message.attributes, media: message.media),
++        message.media.count <= 1
++    else { return nil }
++    if !deleted {
++        guard let channel = message.peers[message.id.peerId] as? TelegramChannel,
++            channel.flags.contains(.isScam)
++                || channel.restrictionInfo?.rules.contains(where: { $0.reason.lowercased() == "spam" }) == true
++        else { return nil }
++    }
++    if let media = message.media.first {
++        guard
++            media is TelegramMediaImage || media is TelegramMediaFile || media is TelegramMediaContact
++                || media is TelegramMediaWebpage
++                || (media is TelegramMediaMap && (media as? TelegramMediaMap)?.liveBroadcastingTimeout == nil)
++        else { return nil }
++    } else if message.text.isEmpty && !message.attributes.contains(where: { $0 is RichTextMessageAttribute }) {
++        return nil
++    }
++    // A copy must not replay inline bot queries or attach the original keyboard.
++    return message.withUpdatedAttributes(
++        message.attributes.filter {
++            $0 is TextEntitiesMessageAttribute || $0 is RichTextMessageAttribute || $0 is MediaSpoilerMessageAttribute
++                || $0 is WebpagePreviewMessageAttribute || $0 is InvertMediaMessageAttribute
++        })
++}
++
++// A deleted post cannot refresh an expired file reference. Upload cached bytes directly.
++func additionalCachedForwardMedia(_ media: Media, mediaBox: MediaBox) -> AnyMediaReference? {
++    let resource =
++        (media as? TelegramMediaFile)?.resource
++        ?? (media as? TelegramMediaImage).flatMap { largestImageRepresentation($0.representations)?.resource }
++    guard let resource, mediaBox.completedResourcePath(resource) != nil else { return nil }
++    return .standalone(media: convertForwardedMediaForLocalUpload(media))
++}
+diff --git a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+index d4807a1e..ce65ed25 100644
+--- a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
++++ b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+@@ -298,7 +298,7 @@ func augmentMediaWithReference(_ mediaReference: AnyMediaReference) -> Media {
+     }
+ }
+ 
+-private func convertForwardedMediaForSecretChat(_ media: Media) -> Media {
++func convertForwardedMediaForLocalUpload(_ media: Media) -> Media {
+     if let file = media as? TelegramMediaFile {
+         return TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: file.partialReference, resource: file.resource, previewRepresentations: file.previewRepresentations, videoThumbnails: file.videoThumbnails, immediateThumbnailData: file.immediateThumbnailData, mimeType: file.mimeType, size: file.size, attributes: file.attributes, alternativeRepresentations: [])
+     } else if let image = media as? TelegramMediaImage {
+@@ -710,16 +710,12 @@ func opportunisticallyTransformMessageWithMedia(network: Network, postbox: Postb
+     |> timeout(2.0, queue: Queue.concurrentDefaultQueue(), alternate: .single(nil))
+ }
+ 
+-private func forwardedMessageToBeReuploaded(transaction: Transaction, id: MessageId) -> Message? {
+-    if let message = transaction.getMessage(id) {
+-        if message.id.namespace != Namespaces.Message.Cloud && !Namespaces.Message.allEphemeral.contains(message.id.namespace) {
+-            return message
+-        } else {
+-            return nil
+-        }
+-    } else {
+-        return nil
++private func forwardedMessageToBeReuploaded(transaction: Transaction, account: PeerId, id: MessageId) -> Message? {
++    guard let message = transaction.getMessage(id) else { return nil }
++    if id.namespace == Namespaces.Message.Cloud {
++        return additionalForwardCopy(message, deleted: additionalIsDeleted(account: account, id: id))
+     }
++    return Namespaces.Message.allEphemeral.contains(id.namespace) ? nil : message
+ }
+ 
+ private func opportunisticallyTransformOutgoingMedia(network: Network, postbox: Postbox, transformOutgoingMessageMedia: TransformOutgoingMessageMedia, messages: [EnqueueMessage], userInteractive: Bool) -> Signal<[(Bool, EnqueueMessage)], NoError> {
+@@ -979,11 +975,14 @@ private func enqueuePluginProcessedMessages(transaction: Transaction, account: A
+                         updatedMessages.append((true, .forward(source: replyToMessageId.messageId, threadId: threadId, grouping: .none, attributes: attributes, correlationId: nil)))
+                     }
+                 }
+-            case let .forward(sourceId, threadId, grouping, forwardAttributes, _):
+-                if let sourceMessage = forwardedMessageToBeReuploaded(transaction: transaction, id: sourceId) {
++            case let .forward(sourceId, threadId, grouping, forwardAttributes, correlationId):
++                if let sourceMessage = forwardedMessageToBeReuploaded(transaction: transaction, account: account.peerId, id: sourceId) {
+                     var mediaReference: AnyMediaReference?
+-                    if sourceMessage.id.peerId.namespace == Namespaces.Peer.SecretChat {
+-                        if let media = sourceMessage.media.first {
++                    if let media = sourceMessage.media.first {
++                        if sourceMessage.id.namespace == Namespaces.Message.Cloud {
++                            mediaReference = additionalCachedForwardMedia(media, mediaBox: account.postbox.mediaBox)
++                                ?? .message(message: MessageReference(sourceMessage), media: media)
++                        } else if sourceMessage.id.peerId.namespace == Namespaces.Peer.SecretChat {
+                             mediaReference = .standalone(media: media)
+                         }
+                     }
+@@ -993,7 +992,7 @@ private func enqueuePluginProcessedMessages(transaction: Transaction, account: A
+                         text = ""
+                         hidesCaption = true
+                     }
+-                    updatedMessages.append((transformedMedia, .message(text: text, attributes: forwardCopyRequestedAttributes(sourceAttributes: sourceMessage.attributes, forwardAttributes: forwardAttributes, hidesCaption: hidesCaption), inlineStickers: [:], mediaReference: mediaReference, threadId: threadId, replyToMessageId: threadId.flatMap { EngineMessageReplySubject(messageId: MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: Int32(clamping: $0)), quote: nil, innerSubject: nil) }, replyToStoryId: nil, localGroupingKey: forwardGroupingKey(grouping: grouping, sourceGroupingKey: sourceMessage.groupingKey, generatedKeys: &localGroupingKeyBySourceKey), correlationId: nil, bubbleUpEmojiOrStickersets: [])))
++                    updatedMessages.append((transformedMedia, .message(text: text, attributes: forwardCopyRequestedAttributes(sourceAttributes: sourceMessage.attributes, forwardAttributes: forwardAttributes, hidesCaption: hidesCaption), inlineStickers: [:], mediaReference: mediaReference, threadId: threadId, replyToMessageId: threadId.flatMap { EngineMessageReplySubject(messageId: MessageId(peerId: peerId, namespace: Namespaces.Message.Cloud, id: Int32(clamping: $0)), quote: nil, innerSubject: nil) }, replyToStoryId: nil, localGroupingKey: forwardGroupingKey(grouping: grouping, sourceGroupingKey: sourceMessage.groupingKey, generatedKeys: &localGroupingKeyBySourceKey), correlationId: correlationId, bubbleUpEmojiOrStickersets: [])))
+                     continue outer
+                 }
+         }
+@@ -1539,7 +1538,7 @@ private func enqueuePluginProcessedMessages(transaction: Transaction, account: A
+                         }
+                         
+                         if peerId.namespace == Namespaces.Peer.SecretChat {
+-                            augmentedMediaList = augmentedMediaList.map(convertForwardedMediaForSecretChat)
++                            augmentedMediaList = augmentedMediaList.map(convertForwardedMediaForLocalUpload)
+                         }
+                         
+                         if threadId == nil, let peer = transaction.getPeer(peerId), peer.isForum {
+diff --git a/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift b/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift
+index 6585a8aa..c59211f8 100644
+--- a/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift
++++ b/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift
+@@ -263,7 +263,7 @@ func mediaContentToUpload(accountPeerId: PeerId, network: Network, postbox: Post
+             return uploadedMediaImageContent(network: network, postbox: postbox, transformOutgoingMessageMedia: transformOutgoingMessageMedia, messageMediaPreuploadManager: messageMediaPreuploadManager, forceReupload: forceReupload, isGrouped: isGrouped, peerId: peerId, image: image, messageId: messageId, text: text, attributes: attributes, autoremoveMessageAttribute: autoremoveMessageAttribute, autoclearMessageAttribute: autoclearMessageAttribute, auxiliaryMethods: auxiliaryMethods)
+         }
+     } else if let file = media as? TelegramMediaFile {
+-        if let resource = file.resource as? CloudDocumentMediaResource {
++        if file.fileId.namespace != Namespaces.Media.LocalFile, let resource = file.resource as? CloudDocumentMediaResource {
+             if peerId.namespace == Namespaces.Peer.SecretChat {
+                 for attribute in file.attributes {
+                     if case let .Sticker(_, packReferenceValue, _) = attribute {
+diff --git a/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
+index aba2f74a..be658405 100644
+--- a/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
++++ b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
+@@ -14,15 +14,22 @@ final class AdditionalArchiveTests: XCTestCase {
+     }
+ 
+     private func archived(
+-        version: Int = 1, attributes: [MessageAttribute] = [], forward: AdditionalArchivedPayload.Forward? = nil
++        version: Int = 1, channel: TelegramChannel? = nil, attributes: [MessageAttribute] = [],
++        forward: AdditionalArchivedPayload.Forward? = nil
+     ) throws -> ArchivedMessage {
+         let encoded = attributes.map { attribute -> Data in
+             let encoder = PostboxEncoder()
+             encoder.encodeRootObject(attribute)
+             return encoder.makeData()
+         }
++        let peers =
++            channel.map { peer -> [Data] in
++                let encoder = PostboxEncoder()
++                encoder.encodeRootObject(peer)
++                return [encoder.makeData()]
++            } ?? []
+         var payload = AdditionalArchivedPayload(
+-            attributes: encoded, media: [], peers: [], author: nil,
++            attributes: encoded, media: [], peers: peers, author: nil,
+             globallyUniqueId: nil, groupingKey: nil, threadId: nil, flags: 0, tags: 0,
+             globalTags: 0, localTags: 0, forward: forward)
+         payload.version = version
+@@ -162,3 +169,62 @@ final class AdditionalSavedMessageTests: StateSyncTestCase {
+         }
+     }
+ }
++
++extension AdditionalArchiveTests {
++    func testArchivedForwardUsesSavedVersionAndChecksSourceProtection() throws {
++        let channel = StateSyncFixture.makeChannel(
++            id: StateSyncFixture.channelPeerId(42), accessHash: 1, title: "Channel")
++        XCTAssertEqual(additionalArchivedForward(try archived(channel: channel))?.text, "Hello world")
++        XCTAssertNil(
++            additionalArchivedForward(try archived(channel: channel.withUpdatedFlags([.copyProtectionEnabled]))))
++        XCTAssertNil(additionalArchivedForward(try archived(version: 999, channel: channel)))
++        XCTAssertNil(additionalArchivedForward(try archived()))
++    }
++
++    func testDeletedForwardPreservesEntitiesWithoutReplayingBotMetadata() throws {
++        let message = SparseFixtures.message(SparseFixtures.channelId, 17, timestamp: 100)
++            .withUpdatedText("Hello")
++            .withUpdatedAttributes([
++                TextEntitiesMessageAttribute(entities: [MessageTextEntity(range: 0..<5, type: .Bold)]),
++                InlineBotMessageAttribute(peerId: nil, title: "bot"),
++            ])
++        XCTAssertNil(additionalForwardCopy(message, deleted: false))
++        let copy = try XCTUnwrap(additionalForwardCopy(message, deleted: true))
++        XCTAssertEqual(copy.text, "Hello")
++        XCTAssertEqual(copy.attributes.count, 1)
++        XCTAssertTrue(copy.attributes.first is TextEntitiesMessageAttribute)
++        XCTAssertNil(additionalForwardCopy(message.withUpdatedFlags([.CopyProtected]), deleted: true))
++        let timed = message.withUpdatedAttributes([
++            AutoremoveTimeoutMessageAttribute(timeout: 10, countdownBeginTime: nil)
++        ])
++        XCTAssertNil(additionalForwardCopy(timed, deleted: true))
++    }
++
++    func testChannelForwardUsesSpamMetadataOnly() {
++        let id = SparseFixtures.channelId
++        let post = SparseFixtures.message(id, 17, timestamp: 100).withUpdatedText("SPAM")
++        func copy(_ reason: String, flags: TelegramChannelFlags = []) -> Message? {
++            let rule = RestrictionRule(platform: "all", reason: reason, text: "SPAM")
++            let channel = StateSyncFixture.makeChannel(
++                id: id, accessHash: 1, title: "SPAM", restrictionInfo: PeerAccessRestrictionInfo(rules: [rule])
++            ).withUpdatedFlags(flags)
++            return additionalForwardCopy(post.withUpdatedPeers(SimpleDictionary([id: channel])), deleted: false)
++        }
++        XCTAssertNil(copy("other"))
++        XCTAssertNotNil(copy("SPAM"))
++        XCTAssertNotNil(copy("", flags: [.isScam]))
++        XCTAssertNil(copy("spam", flags: [.copyProtectionEnabled]))
++    }
++
++    func testDeletedMediaOnlyForwardKeepsAttachment() throws {
++        let message = SparseFixtures.message(SparseFixtures.channelId, 17, timestamp: 100)
++        XCTAssertNil(additionalForwardCopy(message, deleted: true))
++        let contact = TelegramMediaContact(
++            firstName: "A", lastName: "", phoneNumber: "123", peerId: nil, vCardData: nil)
++        let copy = try XCTUnwrap(additionalForwardCopy(message.withUpdatedMedia([contact]), deleted: true))
++        XCTAssertEqual(copy.media.first as? TelegramMediaContact, contact)
++        let live = TelegramMediaMap(
++            latitude: 1, longitude: 2, heading: nil, accuracyRadius: nil, venue: nil, liveBroadcastingTimeout: 60)
++        XCTAssertNil(additionalForwardCopy(message.withUpdatedMedia([live]), deleted: true))
++    }
++}
+diff --git a/submodules/TelegramCore/Tests/StateSync/StateSyncFixture.swift b/submodules/TelegramCore/Tests/StateSync/StateSyncFixture.swift
+index 1c7af3dd..fdda8ba6 100644
+--- a/submodules/TelegramCore/Tests/StateSync/StateSyncFixture.swift
++++ b/submodules/TelegramCore/Tests/StateSync/StateSyncFixture.swift
+@@ -249,7 +249,7 @@ final class StateSyncFixture {
+     }
+ 
+     /// `accessHash: nil` makes a channel no input channel can be built for (`apiInputChannel` returns nil).
+-    static func makeChannel(id: PeerId, accessHash: Int64?, title: String, participationStatus: TelegramChannelParticipationStatus = .member, isBroadcast: Bool = true, adminRights: TelegramChatAdminRights? = nil) -> TelegramChannel {
++    static func makeChannel(id: PeerId, accessHash: Int64?, title: String, participationStatus: TelegramChannelParticipationStatus = .member, isBroadcast: Bool = true, adminRights: TelegramChatAdminRights? = nil, restrictionInfo: PeerAccessRestrictionInfo? = nil) -> TelegramChannel {
+         let info: TelegramChannelInfo
+         if isBroadcast {
+             info = TelegramChannelInfo.broadcast(TelegramChannelBroadcastInfo(flags: []))
+@@ -267,7 +267,7 @@ final class StateSyncFixture {
+             participationStatus: participationStatus,
+             info: info,
+             flags: [],
+-            restrictionInfo: nil,
++            restrictionInfo: restrictionInfo,
+             adminRights: adminRights,
+             bannedRights: nil,
+             defaultBannedRights: nil,

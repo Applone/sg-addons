@@ -77,8 +77,8 @@ index 66ec13e2..e3797ada 100644
 -    case additionalAccount, additionalExceptions, additionalClear, additionalFilters, additionalDiagnostics, additionalPlugins
 +    case additionalAccount, additionalExceptions, additionalClear, additionalFilters, additionalDiagnostics
  
-     case contentSettings
      case languageSettings
+     case featureSettings
 @@ -203,7 +203,6 @@ private func SGControllerEntries(presentationData: PresentationData, callListSet
      entries.append(.header(id: id.count, section: .additionalPremium, text: text("Premium"), badge: nil))
      entries.append(.toggle(id: id.count, section: .additionalPremium, settingName: .additionalLocalPremium, value: profile.localPremium, text: text("localPremium"), enabled: true))

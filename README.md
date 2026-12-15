@@ -25,11 +25,26 @@ Native feature patches for [Swiftgram](https://github.com/Swiftgram/Telegram-iOS
 - **Falling snow in chats** animates the wallpaper behind messages. Enable it
   under **Additional functions → Appearance**. Accounts inherit Default snow
   until you change their snow switch. The effect respects iOS Reduce Motion.
+- **Additional functions → Content restrictions** controls what Full and Lite
+  display locally. Both editions ignore Swiftgram's remote chat blocklists,
+  exceptions and content settings. By default, they show delivered content
+  marked for iOS, additional platforms or all platforms, including sensitive
+  media previews where age verification is not required. Telegram's server
+  access, age checks and copy protection still apply.
+  Accounts inherit the Default content settings until you customize the section
+  for that account. Reopen the chat after changing settings. Enable **Show
+  restriction details in menu** to inspect the original rules on a message
+  through its Swiftgram menu.
 - **Ghost mode** hides read receipts, story views, online status, typing, and
   upload activity, with per-chat exceptions.
 - **Local message history** retains edits and deletions. **Save disappearing media**
   can also retain observed timed or view-once cloud photos, videos, and voice
   messages. Secret chats are excluded.
+- **Forward** sends retained deleted messages and posts from channels marked
+  SPAM or SCAM as copies without the original sender header. Use the chat menu
+  or open a saved revision in Deleted Messages. Archive sharing uses plain text
+  and supports photos, files, contacts and static locations. Media needs cached
+  data or a valid Telegram reference. Copy protection still applies.
 - **Message filters** support per-account settings and JSON import/export.
 - **Telegram ad blocking** hides sponsored messages and search ads without Premium.
 - **Local Premium** adds on-device Saved Messages tags and local profile and badge
@@ -37,6 +52,18 @@ Native feature patches for [Swiftgram](https://github.com/Swiftgram/Telegram-iOS
 - **Python plugins** in Full support per-account settings, message hooks, and menu
   actions. Import `.py` or `.plugin` files under **Additional functions → Plugins**.
   See the [plugin SDK guide](PLUGINS.md) and [example](examples/plugins/uppercase.py).
+
+## Versions
+
+Full and Lite show the installed version under **Additional functions → Diagnostics**.
+The first three numbers match Swiftgram. Increment the fourth for each add-on
+release and start at 1 again when Swiftgram changes. For example, Swiftgram
+13.2.1 starts at `13.2.1.1` with release tag `v13.2.1.1`.
+
+Keep `project.version` in `pyproject.toml`, `uv.lock` and the patched
+`versions.json` in `patches/build/addon-version.patch` in sync. Update
+`patched_tree` in `upstream.json` and leave its `version` at the upstream
+version. AltSource reads the version from each IPA and checks it against the tag.
 
 ## Build manually
 

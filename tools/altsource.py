@@ -57,6 +57,8 @@ def main() -> None:
                 n for n in archive.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info.plist", n)
             ]
             info = plistlib.loads(archive.read(plist))
+            if args.tag != f"v{info['CFBundleShortVersionString']}":
+                raise ValueError(f"{ipa.name} version does not match release tag {args.tag}")
             app_permissions = permissions(archive)
             for bundle in ("SwiftgramPython.bundle", "SwiftgramPythonSDK.bundle"):
                 present = any(bundle in name.split("/") for name in archive.namelist())

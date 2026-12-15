@@ -62,7 +62,7 @@ def git(source: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return subprocess.check_output(["git", "-C", str(source), *args], text=True, env=env).strip()
 
 
-def apply(source: Path, lock: dict[str, str], patches: list[Path]) -> None:
+def apply(source: Path, lock: dict[str, str], patches: list[Path], version: str) -> None:
     if Path(git(source, "rev-parse", "--show-toplevel")).resolve() != source:
         raise ValueError("Source must be the root of its own Git checkout")
     if git(source, "rev-parse", "HEAD") != lock["revision"]:
@@ -78,6 +78,9 @@ def apply(source: Path, lock: dict[str, str], patches: list[Path]) -> None:
         git(source, "read-tree", "HEAD", env=env)
         for patch in patches:
             git(source, "apply", "--cached", "--whitespace=error", str(patch), env=env)
+        app = json.loads(git(source, "show", ":versions.json", env=env))["app"]
+        if app != version:
+            raise ValueError(f"Patched Swiftgram version {app} must match {version}")
         tree = git(source, "write-tree", env=env)
         if tree != lock["patched_tree"]:
             raise ValueError(f"Patched tree {tree} does not match upstream.json patched_tree")
@@ -101,14 +104,16 @@ def main() -> int:
     args = parser.parse_args()
     try:
         lock, patches = configuration(), series()
+        with (ROOT / "pyproject.toml").open("rb") as manifest:
+            project = tomllib.load(manifest).get("project")
+        version = project.get("version") if isinstance(project, dict) else None
+        if (
+            not isinstance(version, str)
+            or not re.fullmatch(r"(?:(?:0|[1-9][0-9]*)\.){3}[1-9][0-9]*", version)
+            or version.rsplit(".", 1)[0] != lock["version"]
+        ):
+            raise ValueError(f"project.version must be {lock['version']}.N with N starting at 1")
         if args.command == "check":
-            with (ROOT / "pyproject.toml").open("rb") as manifest:
-                project = tomllib.load(manifest).get("project")
-            version = project.get("version") if isinstance(project, dict) else None
-            if not isinstance(version, str) or not re.fullmatch(
-                r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version
-            ):
-                raise ValueError("pyproject.toml project.version must use X.Y.Z format")
             if args.release_tag is not None and args.release_tag != f"v{version}":
                 raise ValueError(f"Release tag must be v{version}, got {args.release_tag}")
             for patch in patches:
@@ -133,7 +138,7 @@ def main() -> int:
                 lock["revision"],
             )
             git(source, "checkout", "--quiet", "--detach", "FETCH_HEAD")
-        apply(source, lock, patches)
+        apply(source, lock, patches, version)
         if args.command == "prepare" and args.submodules:
             git(source, "submodule", "update", "--init", "--recursive", "--depth=1")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
