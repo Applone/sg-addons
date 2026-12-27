@@ -96,10 +96,10 @@ index 0000000..9c4e5e0
 +}
 diff --git a/Swiftgram/SGAdditionalCore/Sources/DeletedMessageArchive.swift b/Swiftgram/SGAdditionalCore/Sources/DeletedMessageArchive.swift
 new file mode 100644
-index 00000000..84e90fcf
+index 00000000..2901b0de
 --- /dev/null
 +++ b/Swiftgram/SGAdditionalCore/Sources/DeletedMessageArchive.swift
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,738 @@
 +import Foundation
 +import SQLite3
 +
@@ -659,8 +659,9 @@ index 00000000..84e90fcf
 +            let purged = try transaction { () -> [ArchivedMessageID] in
 +                let rows = try prepare(
 +                    """
-+                    SELECT sequence,payload FROM snapshots WHERE account=? AND (? IS NULL OR chat=?)
-+                    AND (?=0 OR deleted IS NOT NULL)
++                    SELECT sequence,chat,namespace,message,timestamp,CASE WHEN ?5 THEN payload END
++                    FROM snapshots WHERE account=?1 AND (?2 IS NULL OR chat=?3)
++                    AND (?4=0 OR deleted IS NOT NULL)
 +                    """)
 +                defer { sqlite3_finalize(rows) }
 +                bind(rows, 1, account)
@@ -669,19 +670,29 @@ index 00000000..84e90fcf
 +                    bind(rows, 3, chat)
 +                }
 +                sqlite3_bind_int(rows, 4, deletedOnly ? 1 : 0)
++                sqlite3_bind_int(rows, 5, thread == nil ? 0 : 1)
 +                var selected: [(Int64, ArchivedMessageID)] = []
 +                while true {
 +                    let step = sqlite3_step(rows)
 +                    if step == SQLITE_DONE { break }
-+                    guard step == SQLITE_ROW, let bytes = sqlite3_column_blob(rows, 1) else {
++                    guard step == SQLITE_ROW else {
 +                        throw SettingsError.invalid("Cannot enumerate archived messages for deletion.")
 +                    }
-+                    let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(rows, 1)))
-+                    let message = try JSONDecoder().decode(ArchivedMessage.self, from: data)
-+                    if let thread, message.thread != thread { continue }
-+                    if let minTimestamp, message.timestamp < minTimestamp { continue }
-+                    if let maxTimestamp, message.timestamp > maxTimestamp { continue }
-+                    selected.append((sqlite3_column_int64(rows, 0), message.id))
++                    let timestamp = sqlite3_column_int(rows, 4)
++                    if let minTimestamp, timestamp < minTimestamp { continue }
++                    if let maxTimestamp, timestamp > maxTimestamp { continue }
++                    // Only topic-specific clears need to read the full archived message.
++                    if let thread {
++                        guard let bytes = sqlite3_column_blob(rows, 5) else {
++                            throw SettingsError.invalid("Cannot read archived message topic.")
++                        }
++                        let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(rows, 5)))
++                        if try JSONDecoder().decode(ArchivedMessage.self, from: data).thread != thread { continue }
++                    }
++                    let id = ArchivedMessageID(
++                        account: account, chat: String(cString: sqlite3_column_text(rows, 1)),
++                        namespace: sqlite3_column_int(rows, 2), message: sqlite3_column_int(rows, 3))
++                    selected.append((sqlite3_column_int64(rows, 0), id))
 +                }
 +                let tombstone = try prepare("INSERT OR IGNORE INTO purged VALUES(?,?,?,?)")
 +                defer { sqlite3_finalize(tombstone) }
@@ -768,6 +779,22 @@ index 00000000..84e90fcf
 +}
 +
 +extension DeletedMessageArchive {
++    public func recentlyDeletedChats(account: String, since: Int64) throws -> Set<String> {
++        try queue.sync {
++            let sql = try prepare("SELECT DISTINCT chat FROM snapshots WHERE account=? AND deleted>=?")
++            defer { sqlite3_finalize(sql) }
++            bind(sql, 1, account)
++            sqlite3_bind_int64(sql, 2, since)
++            var chats = Set<String>()
++            while true {
++                let step = sqlite3_step(sql)
++                if step == SQLITE_DONE { return chats }
++                guard step == SQLITE_ROW else { throw SettingsError.invalid("Cannot read recently deleted chats.") }
++                chats.insert(String(cString: sqlite3_column_text(sql, 0)))
++            }
++        }
++    }
++
 +    public func deletedMessageIDs(account: String, chat: String? = nil) throws -> [ArchivedMessageID] {
 +        try queue.sync { try readDeletedMessageIDs(account: account, chat: chat) }
 +    }
@@ -1070,10 +1097,10 @@ index 0000000..e371033
 +}
 diff --git a/Swiftgram/SGAdditionalCore/Tests/DeletedArchiveChecks.swift b/Swiftgram/SGAdditionalCore/Tests/DeletedArchiveChecks.swift
 new file mode 100644
-index 00000000..1be1aa6a
+index 00000000..3c44acf0
 --- /dev/null
 +++ b/Swiftgram/SGAdditionalCore/Tests/DeletedArchiveChecks.swift
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,349 @@
 +import Foundation
 +import SQLite3
 +
@@ -1244,6 +1271,35 @@ index 00000000..1be1aa6a
 +        CheckCore.require(FileManager.default.fileExists(atPath: telegramCache.path), "Telegram cache is untouched")
 +    }
 +
++    static func accountClear(root: URL) throws {
++        let directory = root.appendingPathComponent("account-clear")
++        let store = DeletedMessageArchive(directory: directory)
++        let id = ArchivedMessageID(account: "77", chat: "user:42", message: 1)
++        let original = ArchivedMessage(
++            id: id, text: "Old", timestamp: 100, chatTitle: "Chat", senderTitle: "Sender", kind: .text,
++            payload: Data([1]))
++        try store.capture(original)
++        try store.capture(
++            ArchivedMessage(
++                id: id, text: "New", timestamp: 100, chatTitle: "Chat", senderTitle: "Sender", kind: .text,
++                payload: Data([2])), keepRevision: true)
++        _ = try store.markDeleted(id)
++
++        var db: OpaquePointer?
++        guard sqlite3_open(directory.appendingPathComponent("archive.sqlite3").path, &db) == SQLITE_OK else {
++            fatalError("Cannot prepare unreadable archive fixture")
++        }
++        let result = sqlite3_exec(db, "UPDATE snapshots SET payload=zeroblob(0)", nil, nil, nil)
++        sqlite3_close(db)
++        CheckCore.require(result == SQLITE_OK, "unreadable archive fixture")
++        let cleared = try store.purgeAll(account: id.account)
++        let bytes = try store.storageBytes(account: id.account)
++        let recaptured = try store.capture(original)
++        CheckCore.require(
++            cleared == [id] && bytes == 0 && !store.isDeleted(id) && !recaptured,
++            "account clear removes unreadable snapshots and versions and rejects delayed updates")
++    }
++
 +    static func chatClearAndQuota(root: URL) throws {
 +        let store = DeletedMessageArchive(directory: root.appendingPathComponent("archive-chat-clear"))
 +        let deleted = ArchivedMessageID(account: "77", chat: "user:42", message: 1)
@@ -1260,6 +1316,12 @@ index 00000000..1be1aa6a
 +        }
 +        _ = try store.markDeleted(deleted, now: now)
 +        _ = try store.markDeleted(otherChat, now: now)
++        let recent = try store.recentlyDeletedChats(account: "77", since: now)
++        let expired = try store.recentlyDeletedChats(account: "77", since: now + 1)
++        let foreign = try store.recentlyDeletedChats(account: "88", since: now)
++        CheckCore.require(
++            recent == ["user:42", "user:43"] && expired.isEmpty && foreign.isEmpty,
++            "recent deletions respect the account and inclusive time boundary")
 +        let page = try store.page(account: "77", chat: "user:42", search: "sha")
 +        CheckCore.require(page.entries.map { $0.message.id } == [deleted], "search is confined to chat deletions")
 +        let cleared = try store.purgeAll(account: "77", chat: "user:42", deletedOnly: true)
@@ -1267,6 +1329,8 @@ index 00000000..1be1aa6a
 +        CheckCore.require(
 +            !store.isDeleted(deleted) && store.isDeleted(otherChat),
 +            "chat clear updates only matching deletion identities")
++        let afterClear = try store.recentlyDeletedChats(account: "77", since: now)
++        CheckCore.require(afterClear == ["user:43"], "live snapshots do not count as recent deletions")
 +        let remaining = try store.page(account: "77", chat: "user:42", deletedOnly: false)
 +        CheckCore.require(remaining.entries.map { $0.message.id } == [live], "live snapshot survives chat clear")
 +        let bytes = try store.storageBytes(account: "77")
@@ -1299,6 +1363,7 @@ index 00000000..1be1aa6a
 +        try versions(root: root)
 +        try migration(root: root)
 +        try cacheMigration(root: root)
++        try accountClear(root: root)
 +        try chatClearAndQuota(root: root)
 +        let directory = root.appendingPathComponent("snapshot-checks")
 +        var archive: DeletedMessageArchive? = DeletedMessageArchive(directory: directory)
@@ -1413,10 +1478,10 @@ index 58d209f..a4148d8 100644
      ],
      visibility = [
 diff --git a/submodules/Postbox/Sources/Postbox.swift b/submodules/Postbox/Sources/Postbox.swift
-index dc232a8..36721c5 100644
+index e301c6c4..fe390d2d 100644
 --- a/submodules/Postbox/Sources/Postbox.swift
 +++ b/submodules/Postbox/Sources/Postbox.swift
-@@ -43,6 +43,16 @@ public final class Transaction {
+@@ -55,6 +55,16 @@ public final class Transaction {
          self.postbox?.keychainTable.set(key, value: value)
      }
      
@@ -1433,14 +1498,45 @@ index dc232a8..36721c5 100644
      public func setMessageDeletionObserver(_ observer: @escaping ([MessageId]) -> Void) {
          assert(self.queue.isCurrent())
          self.postbox?.messageDeletionObserver = observer
-@@ -1612,6 +1622,7 @@ public func openPostbox(basePath: String, seedConfiguration: SeedConfiguration,
+@@ -258,6 +268,12 @@ public final class Transaction {
+         return self.postbox?.messageHistoryTable.wasDeletedRecently(id) ?? false
+     }
+
++    public func recentlyDeletedMessagePeerIds(namespace: MessageId.Namespace) -> Set<PeerId> {
++        assert(self.queue.isCurrent())
++        assert(!self.disposed)
++        return self.postbox?.messageHistoryTable.recentlyDeletedMessages.peerIds(namespace: namespace) ?? []
++    }
++
+     /// Forgets the deletions recorded for `peerId` (`wasMessageDeletedRecently` answers false for its messages
+     /// again; global ids stay). Only for a removal that was local only, whose messages the server still has and
+     /// the next fetch must store: a debug reset of a chat's cached history.
+@@ -1727,6 +1743,7 @@ public func openPostbox(basePath: String, seedConfiguration: SeedConfiguration,
  }
- 
+
  final class PostboxImpl {
 +    var messageProcessingSessionValidator: (() -> Bool)?
      var messageProcessor: ((StoreMessage, Message?, Transaction) -> StoreMessage?)?
      var messageDeletionObserver: (([MessageId]) -> Void)?
      public let queue: Queue
+diff --git a/submodules/Postbox/Sources/RecentlyDeletedMessages.swift b/submodules/Postbox/Sources/RecentlyDeletedMessages.swift
+index ea84e3a5..8fcf3a6c 100644
+--- a/submodules/Postbox/Sources/RecentlyDeletedMessages.swift
++++ b/submodules/Postbox/Sources/RecentlyDeletedMessages.swift
+@@ -141,6 +141,13 @@ final class RecentlyDeletedMessages {
+         return false
+     }
+
++    func peerIds(namespace: MessageId.Namespace) -> Set<PeerId> {
++        let time = self.now()
++        return Set(self.ids.compactMap { id, entry in
++            id.namespace == namespace && time - entry.time < self.lifetime ? id.peerId : nil
++        })
++    }
++
+     private func prune(at time: Double) {
+         while self.orderStart < self.order.count && time - self.order[self.orderStart].time >= self.lifetime {
+             self.dropOldest()
 diff --git a/submodules/Postbox/Tests/AdditionalMessageProcessingTests.swift b/submodules/Postbox/Tests/AdditionalMessageProcessingTests.swift
 new file mode 100644
 index 0000000..10e1e0f
@@ -1520,6 +1616,25 @@ index 0000000..10e1e0f
 +        }
 +    }
 +}
+diff --git a/submodules/Postbox/Tests/RecentlyDeletedMessagesTests.swift b/submodules/Postbox/Tests/RecentlyDeletedMessagesTests.swift
+index 20ba319f..77cefce1 100644
+--- a/submodules/Postbox/Tests/RecentlyDeletedMessagesTests.swift
++++ b/submodules/Postbox/Tests/RecentlyDeletedMessagesTests.swift
+@@ -95,11 +95,14 @@ final class RecentlyDeletedMessagesTests: XCTestCase {
+         record.add(peerId: self.peerId, namespace: PostboxFixture.messageNamespace, range: 20 ... 30)
+
+         clock.time += 299.0
++        XCTAssertEqual(record.peerIds(namespace: PostboxFixture.messageNamespace), [self.peerId])
++        XCTAssertTrue(record.peerIds(namespace: PostboxFixture.messageNamespace + 1).isEmpty)
+         XCTAssertTrue(record.contains(self.id(5), matchesGlobalId: false))
+         XCTAssertTrue(record.contains(self.id(7), matchesGlobalId: true))
+         XCTAssertTrue(record.contains(self.id(25), matchesGlobalId: false))
+
+         clock.time += 1.0
++        XCTAssertTrue(record.peerIds(namespace: PostboxFixture.messageNamespace).isEmpty)
+         XCTAssertFalse(record.contains(self.id(5), matchesGlobalId: false))
+         XCTAssertFalse(record.contains(self.id(7), matchesGlobalId: true))
+         XCTAssertFalse(record.contains(self.id(25), matchesGlobalId: false))
 diff --git a/submodules/TelegramCore/BUILD b/submodules/TelegramCore/BUILD
 index 8eace30..ca04b14 100644
 --- a/submodules/TelegramCore/BUILD
@@ -1862,14 +1977,15 @@ index 6461aae..4d53c57 100644
      else { return false }
 diff --git a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
 new file mode 100644
-index 00000000..854808c0
+index 00000000..60bc7f4c
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,477 @@
 +import Foundation
 +import Postbox
 +import SGAdditionalCore
 +import SwiftSignalKit
++internal import TelegramApi
 +
 +/// This envelope versions Telegram-specific encoding independently of the SQLite schema.
 +struct AdditionalArchivedPayload: Codable {
@@ -1986,6 +2102,13 @@ index 00000000..854808c0
 +    profile.saveDeleted = profile.archive.capturesDeleted(chat: key, bot: bot, enabled: profile.saveDeleted)
 +    profile.saveEditHistory = profile.archive.capturesHistory(chat: key, bot: bot, enabled: profile.saveEditHistory)
 +    return profile
++}
++
++func additionalIsDeleted(account: PeerId, id: MessageId) -> Bool {
++    guard let key = additionalMessageKey(account: account, id: id),
++        let archived = additionalArchivedID(account: account, id: id)
++    else { return false }
++    return MessageArchive.shared.isDeleted(key) || DeletedMessageArchive.shared.isDeleted(archived)
 +}
 +
 +func additionalSavedMessageConfirmationVersions(
@@ -2184,16 +2307,87 @@ index 00000000..854808c0
 +    }
 +}
 +
++// Remote history deletion can arrive in batches. Only an unfiltered, authoritative answer
++// can extend a local purge beyond the individual deletions we have already received.
++private func additionalClearedHistory(
++    source: FetchMessageHistoryHoleSource, peer: Api.InputPeer, upperBound: MessageId
++) -> Signal<MessageId?, NoError> {
++    source.request(
++        Api.functions.messages.getHistory(
++            peer: peer, offsetId: 0, offsetDate: 0, addOffset: 0, limit: 1, maxId: 0, minId: 0, hash: 0),
++        automaticFloodWait: false)
++        |> map { result -> MessageId? in
++            let messages: [Api.Message]
++            switch result {
++            case .messages(let data):
++                messages = data.messages
++            case .messagesSlice(let data):
++                guard data.count == 0 && data.messages.isEmpty && data.flags & (1 << 1) == 0 else { return nil }
++                return upperBound
++            case .messagesNotModified, .channelMessages:
++                return nil
++            }
++            guard let first = messages.first else { return upperBound }
++            guard case .messageService(let service) = first, case .messageActionHistoryClear = service.action,
++                service.peerId.peerId == upperBound.peerId, service.id > 0
++            else { return nil }
++            return MessageId(
++                peerId: upperBound.peerId, namespace: upperBound.namespace, id: min(service.id, upperBound.id))
++        }
++        |> `catch` { _ -> Signal<MessageId?, NoError> in .single(nil) }
++        |> timeout(3, queue: .concurrentDefaultQueue(), alternate: .single(nil))
++}
++
 +/// Clears saved history and retained Postbox rows locally. A chat clear only affects deleted messages.
 +public func additionalPurgeArchive(account: Account, chat: String? = nil, message: ArchivedMessageID? = nil) -> Signal<
 +    Bool, NoError
 +> {
-+    account.postbox.transaction { transaction -> Bool in
-+        guard let session = account.additionalArchiveSession, transaction.messageProcessingSessionActive else {
-+            return false
++    guard let session = account.additionalArchiveSession else { return .single(false) }
++    return additionalPurgeArchive(
++        account: account.peerId, postbox: account.postbox, source: .network(account.network), session: session,
++        chat: chat, message: message)
++}
++
++func additionalPurgeArchive(
++    account: PeerId, postbox: Postbox, source: FetchMessageHistoryHoleSource, session: ArchiveSession,
++    chat: String? = nil, message: ArchivedMessageID? = nil
++) -> Signal<Bool, NoError> {
++    let key = additionalAccountKey(account)
++    guard session.account == key else { return .single(false) }
++    func purge(_ clearedHistories: [MessageId]) -> Signal<Bool, NoError> {
++        additionalApplyArchivePurge(
++            postbox: postbox, session: session, chat: chat, message: message, clearedHistories: clearedHistories)
++    }
++    guard message == nil && chat == nil else { return purge([]) }
++    return postbox.transaction { transaction -> Signal<[MessageId], NoError> in
++        guard transaction.messageProcessingSessionActive else { return .single([]) }
++        let since = Int64(Date().timeIntervalSince1970 - Transaction.recentlyDeletedMessagesLifetime)
++        // Retained deletions never reach Postbox's recent-deletion log.
++        let chats = (try? DeletedMessageArchive.shared.recentlyDeletedChats(account: key, since: since)) ?? []
++        var peers = transaction.recentlyDeletedMessagePeerIds(namespace: Namespaces.Message.Cloud)
++        peers.formUnion(chats.compactMap(additionalArchivePeer))
++        let requests = peers.compactMap { id -> Signal<MessageId?, NoError>? in
++            guard id.namespace == Namespaces.Peer.CloudUser, id != account,
++                let user = transaction.getPeer(id) as? TelegramUser, user.botInfo == nil,
++                let input = apiInputPeer(user),
++                let last = transaction.messageIdsInRange(
++                    peerId: id, namespace: Namespaces.Message.Cloud, range: 1...Int32.max, limit: 1,
++                    fromUpperBound: true
++                ).first
++            else { return nil }
++            return additionalClearedHistory(source: source, peer: input, upperBound: last)
 +        }
++        return combineLatest(requests) |> map { $0.compactMap { $0 } }
++    } |> switchToLatest |> take(1) |> mapToSignal(purge)
++}
++
++private func additionalApplyArchivePurge(
++    postbox: Postbox, session: ArchiveSession, chat: String?, message: ArchivedMessageID?, clearedHistories: [MessageId]
++) -> Signal<Bool, NoError> {
++    postbox.transaction { transaction -> Bool in
++        guard transaction.messageProcessingSessionActive else { return false }
 +        return ArchiveSessions.shared.perform(session) {
-+            let key = additionalAccountKey(account.peerId)
++            let key = session.account
 +            if let message, message.account != key { return false }
 +            do {
 +                var retained = Set(
@@ -2229,6 +2423,11 @@ index 00000000..854808c0
 +                    return MessageId(peerId: peer, namespace: identity.namespace, id: identity.message)
 +                }
 +                transaction.deleteMessages(ids, forEachMedia: nil)
++                // Never include newer cloud messages or local and scheduled namespaces.
++                for last in clearedHistories {
++                    transaction.deleteMessagesInRange(
++                        peerId: last.peerId, namespace: last.namespace, minId: 1, maxId: last.id, forEachMedia: nil)
++                }
 +                return true
 +            } catch {
 +                DeletedMessageArchive.shared.reportFailure(error)
@@ -2461,10 +2660,10 @@ index e833bda..1fe1d79 100644
      }
 diff --git a/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
 new file mode 100644
-index 00000000..aba2f74a
+index 00000000..982f8996
 --- /dev/null
 +++ b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,297 @@
 +import Foundation
 +import Postbox
 +import SGAdditionalCore
@@ -2627,6 +2826,139 @@ index 00000000..aba2f74a
 +            XCTAssertEqual(stored.text, "Cached text")
 +            XCTAssertEqual(stored.media.first is TelegramMediaImage, id == photoID)
 +        }
++    }
++}
++
++final class AdditionalArchivePurgeTests: StateSyncTestCase {
++    private let account = StateSyncFixture.userPeerId(771129)
++    private var session: ArchiveSession!
++
++    override func setUpWithError() throws {
++        try super.setUpWithError()
++        let key = additionalAccountKey(account)
++        session = ArchiveSessions.shared.begin(account: key)
++        try DeletedMessageArchive.shared.authorizeAccount(key)
++        fixture.transaction { transaction in
++            transaction.setMessageProcessingSessionValidator { true }
++        }
++    }
++
++    override func tearDown() {
++        let key = additionalAccountKey(account)
++        XCTAssertNoThrow(
++            try ArchiveSessions.shared.end(account: key) {
++                try DeletedMessageArchive.shared.removeAccount(key)
++                try MessageArchive.shared.purgeMetadata(account: key)
++            })
++        super.tearDown()
++    }
++
++    private func seedHistory() -> PeerId {
++        let peer = seedUserChat(500)
++        for id: Int32 in [10, 11, 12] {
++            fixture.storeMessage(peerId: peer, id: id, timestamp: baseDate + id, authorId: peer, text: "Cached")
++        }
++        return peer
++    }
++
++    private func retain(_ id: MessageId) throws {
++        let identity = try XCTUnwrap(additionalArchivedID(account: account, id: id))
++        let archive = DeletedMessageArchive.shared
++        try archive.capture(
++            ArchivedMessage(
++                id: identity, text: "Cached", timestamp: baseDate, chatTitle: "", senderTitle: "",
++                kind: .text, payload: Data()))
++        XCTAssertTrue(try archive.markDeleted(identity))
++    }
++
++    private func purge(chat: String? = nil) -> SignalRecorder<Bool> {
++        fixture.observe(
++            additionalPurgeArchive(
++                account: account, postbox: fixture.postbox, source: .network(network), session: session, chat: chat))
++    }
++
++    func testRemoteClearRemovesRemainingBatchesButKeepsNewMessagesAndOtherChats() throws {
++        let peer = seedHistory()
++        let other = seedUserChat(501)
++        fixture.storeMessage(peerId: other, id: 20, timestamp: baseDate, authorId: other, text: "Other")
++        try retain(messageId(peer, 12))
++        server.on("messages.getHistory", .hold)
++        let result = purge()
++        XCTAssertTrue(server.waitForRequest("messages.getHistory"))
++        fixture.storeMessage(peerId: peer, id: 21, timestamp: baseDate + 21, authorId: peer, text: "New")
++        XCTAssertTrue(server.release("messages.getHistory", with: .result(StateSyncApi.messages([]))))
++        XCTAssertEqual(result.wait { !$0.isEmpty }, [true])
++        for id: Int32 in [10, 11, 12] {
++            XCTAssertNil(fixture.message(messageId(peer, id)))
++        }
++        XCTAssertFalse(additionalIsDeleted(account: account, id: messageId(peer, 12)))
++        XCTAssertNotNil(fixture.message(messageId(peer, 21)))
++        XCTAssertNotNil(fixture.message(messageId(other, 20)))
++        XCTAssertEqual(server.requestNames, ["messages.getHistory"])
++    }
++
++    func testDeletionAlreadyAppliedByPostboxAlsoTriggersCheck() {
++        let peer = seedHistory()
++        fixture.transaction { transaction in
++            transaction.deleteMessagesWithGlobalIds([12], forEachMedia: nil)
++        }
++        server.on("messages.getHistory", .result(StateSyncApi.messages([])))
++        XCTAssertEqual(purge().wait { !$0.isEmpty }, [true])
++        XCTAssertNil(fixture.message(messageId(peer, 10)))
++        XCTAssertNil(fixture.message(messageId(peer, 11)))
++        XCTAssertEqual(server.requestNames, ["messages.getHistory"])
++    }
++
++    func testNonemptyOrFailedHistoryCheckOnlyPurgesRetainedMessages() throws {
++        let peer = seedHistory()
++        try retain(messageId(peer, 12))
++        server.on(
++            "messages.getHistory",
++            .result(
++                StateSyncApi.messages([
++                    StateSyncApi.privateMessage(id: 11, peerUserId: 500, date: baseDate)
++                ])))
++        XCTAssertEqual(purge().wait { !$0.isEmpty }, [true])
++        XCTAssertNil(fixture.message(messageId(peer, 12)))
++        XCTAssertNotNil(fixture.message(messageId(peer, 11)))
++        try retain(messageId(peer, 11))
++        server.on("messages.getHistory", .error(code: 400, text: "PEER_ID_INVALID"))
++        XCTAssertEqual(purge().wait { !$0.isEmpty }, [true])
++        XCTAssertNil(fixture.message(messageId(peer, 11)))
++        XCTAssertNotNil(fixture.message(messageId(peer, 10)))
++        XCTAssertEqual(server.requestNames.count, 2)
++    }
++
++    func testHistoryClearMarkerOnlyCoversOlderMessages() throws {
++        let peer = seedHistory()
++        try retain(messageId(peer, 10))
++        let marker = TruthApi.historyClear(.user(500), id: 11, date: baseDate)
++        server.on("messages.getHistory", .result(StateSyncApi.messages([marker])))
++        XCTAssertEqual(purge().wait { !$0.isEmpty }, [true])
++        XCTAssertNil(fixture.message(messageId(peer, 11)))
++        XCTAssertNotNil(fixture.message(messageId(peer, 12)))
++    }
++
++    func testLogoutDuringConfirmationCancelsPurge() throws {
++        let peer = seedHistory()
++        try retain(messageId(peer, 12))
++        server.on("messages.getHistory", .hold)
++        let result = purge()
++        XCTAssertTrue(server.waitForRequest("messages.getHistory"))
++        ArchiveSessions.shared.end(account: session.account) {}
++        XCTAssertTrue(server.release("messages.getHistory", with: .result(StateSyncApi.messages([]))))
++        XCTAssertEqual(result.wait { !$0.isEmpty }, [false])
++        XCTAssertNotNil(fixture.message(messageId(peer, 10)))
++        XCTAssertTrue(additionalIsDeleted(account: account, id: messageId(peer, 12)))
++    }
++
++    func testChatClearStaysLocal() throws {
++        let peer = seedHistory()
++        try retain(messageId(peer, 12))
++        XCTAssertEqual(purge(chat: additionalChatKey(peer)).wait { !$0.isEmpty }, [true])
++        XCTAssertNil(fixture.message(messageId(peer, 12)))
++        XCTAssertNotNil(fixture.message(messageId(peer, 11)))
++        XCTAssertTrue(server.requestNames.isEmpty)
 +    }
 +}
 diff --git a/build-system/Make/Make.py b/build-system/Make/Make.py

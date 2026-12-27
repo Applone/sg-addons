@@ -40,6 +40,11 @@ Native feature patches for [Swiftgram](https://github.com/Swiftgram/Telegram-iOS
 - **Local message history** retains edits and deletions. **Save disappearing media**
   can also retain observed timed or view-once cloud photos, videos, and voice
   messages. Secret chats are excluded.
+  **Clear all archives** also checks personal chats with deletions in the last
+  five minutes. If Telegram confirms that the history was cleared on another
+  device, Swiftgram removes the remaining cached messages locally. Without
+  confirmation it clears only saved deletions and edit history. This action
+  never deletes messages on Telegram's servers.
 - **Forward** sends retained deleted messages and posts from channels marked
   SPAM or SCAM as copies without the original sender header. Use the chat menu
   or open a saved revision in Deleted Messages. Archive sharing uses plain text

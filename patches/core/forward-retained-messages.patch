@@ -43,24 +43,10 @@ index 2f27526c..34b4ccff 100644
              model.push(
                  additionalArchivedMessageController(context: context, message: versions[id - 20000], historical: true))
 diff --git a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
-index 854808c0..01762aa7 100644
+index 60bc7f4c..12388c71 100644
 --- a/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
 +++ b/submodules/TelegramCore/Sources/AdditionalFunctions/AdditionalMessageArchive.swift
-@@ -120,6 +120,13 @@ func additionalArchiveProfile(account: PeerId, chat: PeerId, transaction: Transa
-     return profile
- }
- 
-+func additionalIsDeleted(account: PeerId, id: MessageId) -> Bool {
-+    guard let key = additionalMessageKey(account: account, id: id),
-+        let archived = additionalArchivedID(account: account, id: id)
-+    else { return false }
-+    return MessageArchive.shared.isDeleted(key) || DeletedMessageArchive.shared.isDeleted(archived)
-+}
-+
- func additionalSavedMessageConfirmationVersions(
-     account: PeerId, messages: [Message], excluding checked: Set<MessageId>
- ) -> [MessageId: UInt32] {
-@@ -128,9 +135,7 @@ func additionalSavedMessageConfirmationVersions(
+@@ -136,9 +136,7 @@ func additionalSavedMessageConfirmationVersions(
          let id = message.id
          guard id.peerId == account, !checked.contains(id),
              additionalCanArchive(attributes: message.attributes, media: message.media),
@@ -71,7 +57,7 @@ index 854808c0..01762aa7 100644
          else { continue }
          versions[id] = message.stableVersion
          if versions.count == historyFillConfirmationLimit { break }
-@@ -391,3 +396,31 @@ public func additionalArchivedContext(_ message: ArchivedMessage) throws -> Arch
+@@ -475,3 +473,31 @@ public func additionalArchivedContext(_ message: ArchivedMessage) throws -> Arch
      }
      return ArchivedMessageContext(reply: reply, forwardedFrom: forwarded, isForwarded: payload.forward != nil)
  }
@@ -236,7 +222,7 @@ index 6585a8aa..c59211f8 100644
                  for attribute in file.attributes {
                      if case let .Sticker(_, packReferenceValue, _) = attribute {
 diff --git a/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
-index aba2f74a..be658405 100644
+index 982f8996..51064345 100644
 --- a/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
 +++ b/submodules/TelegramCore/Tests/AdditionalArchiveTests.swift
 @@ -14,15 +14,22 @@ final class AdditionalArchiveTests: XCTestCase {
@@ -264,11 +250,10 @@ index aba2f74a..be658405 100644
              globallyUniqueId: nil, groupingKey: nil, threadId: nil, flags: 0, tags: 0,
              globalTags: 0, localTags: 0, forward: forward)
          payload.version = version
-@@ -162,3 +169,62 @@ final class AdditionalSavedMessageTests: StateSyncTestCase {
-         }
+@@ -163,6 +170,65 @@ final class AdditionalSavedMessageTests: StateSyncTestCase {
      }
  }
-+
+
 +extension AdditionalArchiveTests {
 +    func testArchivedForwardUsesSavedVersionAndChecksSourceProtection() throws {
 +        let channel = StateSyncFixture.makeChannel(
@@ -327,6 +312,10 @@ index aba2f74a..be658405 100644
 +        XCTAssertNil(additionalForwardCopy(message.withUpdatedMedia([live]), deleted: true))
 +    }
 +}
++
+ final class AdditionalArchivePurgeTests: StateSyncTestCase {
+     private let account = StateSyncFixture.userPeerId(771129)
+     private var session: ArchiveSession!
 diff --git a/submodules/TelegramCore/Tests/StateSync/StateSyncFixture.swift b/submodules/TelegramCore/Tests/StateSync/StateSyncFixture.swift
 index 1c7af3dd..fdda8ba6 100644
 --- a/submodules/TelegramCore/Tests/StateSync/StateSyncFixture.swift
