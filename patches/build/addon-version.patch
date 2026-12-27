@@ -32,14 +32,3 @@ index 617a9e78..8ead23e7 100644
                  title: UserDefaults.standard.string(forKey: "SwiftgramAddonStorageStatus")
                      ?? "Storage status unavailable"),
          ]
-diff --git a/versions.json b/versions.json
-index fc786938..8bb46636 100644
---- a/versions.json
-+++ b/versions.json
-@@ -1,5 +1,5 @@
- {
--    "app": "13.2.1",
-+    "app": "13.2.1.1",
-     "xcode": "27.1",
-     "deploy_xcode": "27.1",
-     "bazel": "9.2.0:dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6",

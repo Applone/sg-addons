@@ -65,10 +65,12 @@ The first three numbers match Swiftgram. Increment the fourth for each add-on
 release and start at 1 again when Swiftgram changes. For example, Swiftgram
 13.2.1 starts at `13.2.1.1` with release tag `v13.2.1.1`.
 
-Keep `project.version` in `pyproject.toml`, `uv.lock` and the patched
-`versions.json` in `patches/build/addon-version.patch` in sync. Update
-`patched_tree` in `upstream.json` and leave its `version` at the upstream
-version. AltSource reads the version from each IPA and checks it against the tag.
+Run `uv version 13.2.1.2` (substitute the new version) to update
+`project.version` in `pyproject.toml` and refresh `uv.lock`. Both `prepare` and
+`apply` verify `patched_tree` with the upstream version, then set and stage
+`versions.json` using `project.version`. A release bump alone requires no
+changes to patches or `upstream.json`. AltSource reads the version from each
+IPA and checks it against the tag.
 
 ## Build manually
 

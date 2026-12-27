@@ -285,7 +285,7 @@ wheels = [
 
 [[package]]
 name = "sg-addons-tools"
-version = "13.2.1.1"
+version = "13.2.1.2"
 source = { virtual = "." }
 
 [package.dev-dependencies]

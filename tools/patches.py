@@ -78,9 +78,9 @@ def apply(source: Path, lock: dict[str, str], patches: list[Path], version: str)
         git(source, "read-tree", "HEAD", env=env)
         for patch in patches:
             git(source, "apply", "--cached", "--whitespace=error", str(patch), env=env)
-        app = json.loads(git(source, "show", ":versions.json", env=env))["app"]
-        if app != version:
-            raise ValueError(f"Patched Swiftgram version {app} must match {version}")
+        versions = json.loads(git(source, "show", ":versions.json", env=env))
+        if versions.get("app") != lock["version"]:
+            raise ValueError("versions.json app must match the upstream Swiftgram version")
         tree = git(source, "write-tree", env=env)
         if tree != lock["patched_tree"]:
             raise ValueError(f"Patched tree {tree} does not match upstream.json patched_tree")
@@ -89,6 +89,12 @@ def apply(source: Path, lock: dict[str, str], patches: list[Path], version: str)
         git(source, "apply", "--index", "--whitespace=error", str(patch))
         print(f"Applied {patch.relative_to(ROOT)}", flush=True)
     print(f"Verified patched tree: {tree}", flush=True)
+
+    # Keep release bumps independent of the pinned patch tree.
+    versions["app"] = version
+    (source / "versions.json").write_text(json.dumps(versions, indent=4) + "\n", encoding="utf-8")
+    git(source, "add", "--", "versions.json")
+    print(f"Set Swiftgram version to {version}", flush=True)
 
 
 def main() -> int:
